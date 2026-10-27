@@ -14,7 +14,7 @@ namespace Ro3Emu.Server.Game;
 /// ServerOptions.GmOpenWhenEmpty is false (a Production host, docs/guide/gm-access.md). The loopback HTTP /ro3emu/gm keeps
 /// "empty = everyone" (<see cref="Allowed(ServerOptions, string?, bool)"/>).
 /// </summary>
-public sealed class GmCommands(IOptions<ServerOptions> options, GameData data, SessionRegistry sessions, CharacterService character, SceneService scene, TaskService tasks, IServiceProvider services, ILogger<GmCommands> log)
+public sealed partial class GmCommands(IOptions<ServerOptions> options, GameData data, SessionRegistry sessions, CharacterService character, SceneService scene, TaskService tasks, IServiceProvider services, ILogger<GmCommands> log)
 {
     public const uint BroadcastNotify = 83270;
     public const uint GeneralProcGm = 30300;
@@ -115,6 +115,14 @@ public sealed class GmCommands(IOptions<ServerOptions> options, GameData data, S
             await session.SendGameAsync(GeneralProcGm, new GeneralGMProcRsp { Result = 0, ErrInfo = param + (Allowed(session) ? ":1" : ":0") });
             return;
         }
+        if ((int)req.GmType == OpKillEntity)
+        {
+            var response = Allowed(session)
+                ? await KillEntityAsync(session, param.Split(',', StringSplitOptions.TrimEntries))
+                : new GeneralGMProcRsp { Result = ErrorCodes.NoPermission, ErrInfo = "GM commands are not enabled for this account." };
+            await session.SendGameAsync(GeneralProcGm, response);
+            return;
+        }
         string reply;
         if (!Allowed(session))
         {
@@ -189,6 +197,8 @@ public sealed class GmCommands(IOptions<ServerOptions> options, GameData data, S
                 return $"Warp to {scene} {data.MapName(scene)}";
             case OpClearPack:
                 return await character.ClearBagAsync(s);
+            case OpKillEntity:
+                return (await KillEntityAsync(s, args)).ErrInfo;
             case OpFullHpMp:
                 return "HP and SP are always full (no combat yet).";
             case OpSetJob:
@@ -205,6 +215,7 @@ public sealed class GmCommands(IOptions<ServerOptions> options, GameData data, S
     {
         ["help"] = ("", (s, _) => ReplyAsync(s, "Commands: " + string.Join("  ", Commands().Select(c => $"!{c.Key} {c.Value.Usage}".Trim())))),
         ["where"] = ("", Where),
+        ["kill"] = ("[target UID] (test aid: defaults to the selected monster)", KillSelectedAsync),
         ["dungeonsolo"] = ("on|off (test aid, this role session only)", async (s, a) =>
         {
             if (a.Length != 1 || a[0].ToLowerInvariant() is not ("on" or "off")) throw new ArgumentException("on|off");

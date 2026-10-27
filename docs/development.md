@@ -6,6 +6,10 @@ You need only the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.
 client DLLs and RO3Emu from source and runs RO3Emu with this repository as its home; `scripts\join.cmd <address>` does the
 same for joining, and both take any RO3Emu.exe option. On Linux, `scripts/server.sh` builds and runs the server from source.
 
+The client DLL build needs your installed game's managed DLLs. The script uses the game folder remembered in
+`RO3Emu.settings.json`, then `RO3_CLIENT_DIR`, then `C:\RO3\ROO_PC`. To choose a different folder, run
+`scripts\start.cmd -ClientDir "C:\Games\Ragnarok3"` (the folder containing `ro3.exe`).
+
 The same steps by hand:
 
 ```bash

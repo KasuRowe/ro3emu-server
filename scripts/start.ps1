@@ -26,12 +26,31 @@ if (-not $sdk) {
     Fail "The .NET 10 SDK is needed to build from source (https://dotnet.microsoft.com/download/dotnet/10.0, or winget install Microsoft.DotNet.SDK.10). Players: use RO3Emu.exe from the release zip instead, it needs nothing installed."
 }
 
+if (-not $ClientDir) {
+    # Build against the same remembered game folder that RO3Emu uses when it starts.
+    $settingsPath = Join-Path $root 'RO3Emu.settings.json'
+    $savedClient = $null
+    if (Test-Path -LiteralPath $settingsPath) {
+        try { $savedClient = (Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json).ClientDir }
+        catch { Write-Warning 'Could not read the saved game folder; trying RO3_CLIENT_DIR and the default folder.' }
+    }
+    foreach ($candidate in @($savedClient, $env:RO3_CLIENT_DIR, 'C:\RO3\ROO_PC')) {
+        if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'ro3_Data\Managed\Assembly-CSharp.dll'))) {
+            $ClientDir = $candidate
+            break
+        }
+    }
+    if (-not $ClientDir) { Fail 'No game folder found for the client build. Run scripts\start.cmd -ClientDir "<folder with ro3.exe>".' }
+}
+
 $clientBuild = @()
 if ($ClientDir) {
     # The client hooks and the translation patch compile against this client's DLLs, not the default folder's.
     $ClientDir = (Resolve-Path -LiteralPath $ClientDir).Path
     $managed = Join-Path $ClientDir 'ro3_Data\Managed'
     if (-not (Test-Path -LiteralPath (Join-Path $managed 'Assembly-CSharp.dll'))) { Fail "No game found in $ClientDir (expected ro3_Data\Managed\Assembly-CSharp.dll)." }
+    if (-not (Test-Path -LiteralPath (Join-Path $managed 'mscorlib.dll'))) { Fail "The game folder is incomplete: $managed\mscorlib.dll is missing. Repair the game before building." }
+    Write-Host "Game folder: $ClientDir" -ForegroundColor Cyan
     $env:RO3_CLIENT_DIR = $ClientDir
     $clientBuild = @("-p:ClientManaged=$managed")
 }

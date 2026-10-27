@@ -9,7 +9,9 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 
 Push-Location $root
 try {
-    $files = @(git ls-files src/Ro3Emu.ClientHooks src/Ro3Emu.Loc | Where-Object { $_ -notmatch '/(bin|obj)/' })
+    # Include new source files before they are staged, in the same order as after they are committed.
+    $files = @(git ls-files --cached --others --exclude-standard src/Ro3Emu.ClientHooks src/Ro3Emu.Loc | Where-Object { $_ -notmatch '/(bin|obj)/' })
+    [Array]::Sort($files, [StringComparer]::Ordinal)
     $hashes = @($files | git hash-object --stdin-paths)
     $text = (0..($files.Count - 1) | ForEach-Object { "$($files[$_]) $($hashes[$_])" }) -join "`n"
     $sha = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))

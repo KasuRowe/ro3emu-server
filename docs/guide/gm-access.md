@@ -19,6 +19,29 @@ At startup the server logs who has GM. With an empty list it warns loudly in bot
 - Production and nobody has GM: `!!! Production: Ro3Emu:GmAccounts is empty, so NO account has GM commands in game.`
 - GM open to everyone on a public address (`PublicHost` not loopback): `!!! Ro3Emu:GmAccounts is empty and GM is open: EVERY account can use GM commands in game ...`
 
+## Browse items
+
+In **Common → Add item**, the client hook shows an item grid with ten rows per page. Search by item name or ID,
+filter by type or quality, and use **Previous / Next** to browse. Select a row, enter a positive quantity, then click
+**Add selected item**. The server reports the result through the usual GM notice. Changing a filter or page clears
+the selection. **Back to commands** returns to the original ID inputs and presets.
+
+The catalogue is read from your installed client and uses its item names plus the installed English translations.
+After updating the hook, restart the game through `scripts\start.cmd` to install it. The browser uses the same GM
+request and account permissions as the original panel; see [client evidence](../research/gm-item-browser-evidence.md).
+
+## Kill a monster
+
+Select a living monster, then type `!kill` in chat. This local test aid uses the client's locked target (31029).
+`!kill <UID>` also accepts an explicit unique entity ID. The GM panel's **Gameplay → Kill target unit** button works
+with that same UID entered in **Target ID**, followed by **Execute**. Use the spawned unit's UID, not its NPCConfig
+template ID. The panel does not automatically substitute your selection for this operation.
+
+Only living, visible monsters in the GM's current scene/line/instance are accepted. Player and self kills are
+unsupported. The client's `0` default means self, so the panel refuses it with an explanation; it does not mean
+the selected monster. Kills use the ordinary durable reward/death flow, including kill observers and corpse removal.
+Reward attribution to the GM is inferred; see [GM kill evidence](../research/gm-kill-evidence.md).
+
 ## Configuration
 
 Like every `Ro3Emu:` option, the list can be set in `appsettings.json`:

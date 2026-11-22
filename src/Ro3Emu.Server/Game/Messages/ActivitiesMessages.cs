@@ -142,6 +142,14 @@ public sealed class ActivitiesMessages(PraiseService praise, CasualBattleService
         {
             await activities.CommonAsync(session, CommonActivityReq.Parser.ParseFrom(body.Span));
         });
+        // The cash shop (MG_Pay): free products, NewActivityService.Purchases. 2004 is the server's notice only.
+        routes.Map(NewActivityService.CreateOrder, "activities", async (session, msgId, body) =>
+            await activities.CreateOrderAsync(session, CreateOrderReq.Parser.ParseFrom(body.Span)));
+        routes.Map(NewActivityService.PayResult, "activities", async (session, msgId, body) =>
+            await activities.PayResultAsync(session, PayResultReq.Parser.ParseFrom(body.Span)));
+        routes.Map(NewActivityService.FirstRechargeAward, "activities", async (session, msgId, body) =>
+            await activities.FirstRechargeAwardsAsync(session));
+        routes.Map(NewActivityService.FirstRechargeUpdate, "activities", async (session, msgId, body) => { });
         routes.Map(NewActivityService.LevelAward, "activities", async (session, msgId, body) =>
         {
             await activities.LevelAwardAsync(session, GetThreeDayLevelAwardReq.Parser.ParseFrom(body.Span));
@@ -407,6 +415,30 @@ public sealed class ActivitiesMessages(PraiseService praise, CasualBattleService
         routes.Map(DungeonService.ClaimHonor, "dungeons", async (session, msgId, body) =>
         {
             await dungeons.ClaimHonorAsync(session, MultiDungeonClaimHonorAwardReq.Parser.ParseFrom(body.Span));
+        });
+        routes.Map(CasualBattleService.Transfer, "dungeons", async (session, msgId, body) =>
+        {
+            await casual.TransferAsync(session, DungeonTeamTransferReq.Parser.ParseFrom(body.Span));
+        });
+        routes.Map(CasualBattleService.Follow, "dungeons", async (session, msgId, body) =>
+        {
+            await casual.FollowAsync(session, DungeonTeamFollowReq.Parser.ParseFrom(body.Span));
+        });
+        routes.Map(CasualBattleService.SwapPosition, "dungeons", async (session, msgId, body) =>
+        {
+            await casual.SwapPositionAsync(session, DungeonTeamSwapPositionReq.Parser.ParseFrom(body.Span));
+        });
+        routes.Map(CasualBattleService.SetFlag, "dungeons", async (session, msgId, body) =>
+        {
+            await casual.SetFlagAsync(session, DungeonTeamSetFlagReq.Parser.ParseFrom(body.Span));
+        });
+        routes.Map(CasualBattleService.Rally, "dungeons", async (session, msgId, body) =>
+        {
+            await casual.RallyAsync(session, DungeonTeamRallyReq.Parser.ParseFrom(body.Span));
+        });
+        routes.Map(CasualBattleService.RallyReply, "dungeons", async (session, msgId, body) =>
+        {
+            await casual.RallyReplyAsync(session, DungeonTeamRallyReplyReq.Parser.ParseFrom(body.Span));
         });
         routes.Map(PraiseService.Praise, "praise", async (session, msgId, body) =>
         {

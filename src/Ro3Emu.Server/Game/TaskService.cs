@@ -101,6 +101,9 @@ public sealed partial class TaskService
         cards.RequiredCollectionRefresh = RefreshCollectionRequiredAsync;
         character.GetKillTaskParticipantKeys = GetKillTaskParticipantKeys;
         character.StageKillTaskObligations = StageKillTaskObligations;
+        ExtraTasks.Add(DungeonRunTasks); // TaskService.DungeonTasks.cs
+        QuestDelivered.Add(AddFactionPoints); // 101022 (TaskService.FactionQuest.cs)
+        combat.PlayerKilled.Add(OnFactionPlayerKilledAsync); // 101023
     }
 
     /// <summary>Delivered = completeTaskNum &gt; 0 or status 4 (the client's CheckTaskDeliveryed). Without quest state: true.</summary>
@@ -108,7 +111,7 @@ public sealed partial class TaskService
     /// Tasks the client shows that are not quests of this service (the pass challenges, NewActivityService.PassPlay):
     /// added to every 5027 so the dataset's diff never drops them. They are not in <see cref="GameSession.Tasks"/>.
     /// </summary>
-    public List<Func<GameSession, IEnumerable<TaskInfo>>> ExtraTasks { get; } = new();
+    public List<Func<GameSession, IEnumerable<TaskInfo>>> ExtraTasks { get; } = [];
 
     /// <summary>5027: the role's quests plus <see cref="ExtraTasks"/>, as the change since the last send.</summary>
     public Task SyncTasksAsync(GameSession session)
@@ -124,6 +127,10 @@ public sealed partial class TaskService
         session.Tasks is not { } t
         || (t.CompleteTaskNum.TryGetValue(taskId, out int n) && n > 0)
         || (t.Infos.TryGetValue(taskId, out var info) && info.Status == Delivered);
+
+    /// <summary>The quest is accepted and not yet delivered (Running or Finish).</summary>
+    public static bool IsActive(GameSession session, long taskId) =>
+        session.Tasks is { } t && t.Infos.TryGetValue(taskId, out var info) && info.Status is Running or Finished;
 
     // ---- login ----
 
@@ -200,18 +207,36 @@ public sealed partial class TaskService
                 || (npcId != 0 && t[1] == npcId)) ? 1 : 0);
     }
 
-    /// <summary>31209 CLIENT_ENTERAREA: target 104003 [map, area] (the region itself is trusted to the client).</summary>
-    public Task OnAreaAsync(GameSession session, ClientEnterAreaReq req) =>
-        ProgressAsync(session, TArea, t => t.Length >= 3 && t[1] == session.SceneEntry && t[2] == req.AreaId ? 1 : 0);
+    /// <summary>
+    /// 31209 CLIENT_ENTERAREA: target 104003 [map, area]. The client tests the region itself; the server holds it to the
+    /// player being near that region (SceneService.NearRegion), so a report from across the map is refused and counted.
+    /// </summary>
+    public Task OnAreaAsync(GameSession session, ClientEnterAreaReq req)
+    {
+        if (!_scene.NearRegion(session, req.AreaId))
+        {
+            _scene.Cheats.Refused(session, CheatMonitor.QuestArea,
+                $"area {req.AreaId} of scene {session.SceneEntry} reported at {session.Position.X:F0},{session.Position.Z:F0}");
+            return Task.CompletedTask;
+        }
+        return ProgressAsync(session, TArea, t => t.Length >= 3 && t[1] == session.SceneEntry && t[2] == req.AreaId ? 1 : 0);
+    }
 
-    /// <summary>31214 TASK_TRIGGER_EVENT: target 103046 [interactId, n]; the request's taskId field carries the interaction id.</summary>
+    /// <summary>
+    /// 31214 TASK_TRIGGER_EVENT: target 103046 [interactId, n]; the request's taskId field carries the interaction id. The
+    /// interaction is an NPCInteractConfig row of the NPCs whose _iInteractID lists it (40004201 is NPC 400042's): when the
+    /// map places such an NPC, the player must stand within <see cref="InteractReach"/> m of one.
+    /// </summary>
     public async Task OnClientInteractAsync(GameSession session, TriggerTaskEventReq req)
     {
         using var gate = await LockTasksAsync(session);
         if (BeforeProgress is { } before) await before(session);
-        // C3 reports the final required value, never a delta. Active task + configured map are the available
-        // context (inferred); this packet cannot prove that the local interaction animation actually ran.
-        bool matches = req.GoalCount > 0 && session.Tasks?.Infos.Values.Any(i => i.Status == Running
+        // C3 reports the final required value, never a delta. Active task + configured map + the NPC nearby are the
+        // available context (inferred); this packet cannot prove that the local interaction animation actually ran.
+        bool near = InteractNear(session, req.TaskId);
+        if (!near) _scene.Cheats.Refused(session, CheatMonitor.QuestInteract,
+            $"interaction {req.TaskId} in scene {session.SceneEntry} reported at {session.Position.X:F0},{session.Position.Z:F0}");
+        bool matches = near && req.GoalCount > 0 && session.Tasks?.Infos.Values.Any(i => i.Status == Running
             && Defs().TryGetValue(i.TaskId, out var d) && ContextMapMatches(session, d)
             && d.Targets.Any(t => t is [TClientInteract, var id, var required] && id == req.TaskId && required == req.GoalCount)) == true;
         if (matches) await ProgressCoreAsync(session, TClientInteract,
@@ -219,6 +244,15 @@ public sealed partial class TaskService
             d => ContextMapMatches(session, d));
         await session.SendGameAsync(TriggerTaskEvent, new TriggerTaskEventResp
         { Result = matches ? 0 : ErrorCodes.TaskRequirements, TaskId = req.TaskId, GoalCount = req.GoalCount });
+    }
+
+    /// <summary>(inferred) As a dialog's 12 m (TaskActions.NearPoint), plus the interaction's own approach.</summary>
+    private const float InteractReach = 15;
+
+    private bool InteractNear(GameSession session, long interactId)
+    {
+        long npc = interactId / 100;
+        return Data.Config.NPCConfig.Get(_data, npc) is not { } row || !row.InteractId.Contains(interactId) || _scene.NearNpc(session, npc, InteractReach);
     }
 
     /// <summary>
@@ -288,6 +322,7 @@ public sealed partial class TaskService
             Accept(session, id);
             changed = true;
         }
+        if (AcceptFactionTasks(session) > 0) changed = true; // a new game day (TaskService.FactionQuest.cs)
         if (changed) await FlushAsync(session);
     }
 
@@ -523,7 +558,7 @@ public sealed partial class TaskService
                     moved = true;
                     if (def.Type == ChickenTaskType) chickenFinished.Add(def.Id);
                 }
-                if (def.Deliver == ReceiveAuto)
+                if (def.Deliver == ReceiveAuto || DeliversItself(def))
                 {
                     int result = await DeliverCoreAsync(session, context, def.Id);
                     if (result == 0) moved = true;
@@ -574,7 +609,8 @@ public sealed partial class TaskService
         var daily = PrepareDailyDelivery?.Invoke(session, id);
         if (IsDelivered(session, id) && daily?.MirrorChanged != true) return ErrorCodes.TaskStatus;
         var def = Defs()[id];
-        if (!TryDeliveryActions(session, context, def, out var costs, out bool cutScene, out int? questMount)) return ErrorCodes.TaskRequirements;
+        if (!TryDeliveryActions(session, context, def, out var costs, out bool cutScene, out int? questMount, out var guildActivities))
+            return ErrorCodes.TaskRequirements;
         foreach (var target in def.Targets.Where(t => t[0] == TSubmit))
         {
             if (!Supported(target) || target[2] > int.MaxValue) return ErrorCodes.TaskRequirements;
@@ -593,8 +629,12 @@ public sealed partial class TaskService
             // 5021 is the authoritative season snapshot sent to this session, also used by client previews.
             int? playBook = session.Synced.GetValueOrDefault(SeasonService.SeasonSync) is DBSeasonInfo { Current: { } current }
                 ? (int)current.PlayBookId : null;
-            var plan = _awards.Resolve(session, def.Award, playBook);
-            var runtime = new TaskRuntimeState { CompletedGuides = session.TaskRuntime.CompletedGuides.ToHashSet(), InCutScene = session.InCutScene || cutScene };
+            var plan = _awards.ResolveTask(session, def.Award, playBook);
+            var runtime = new TaskRuntimeState
+            {
+                CompletedGuides = [.. session.TaskRuntime.CompletedGuides], InCutScene = session.InCutScene || cutScene,
+                FactionDay = session.TaskRuntime.FactionDay, FactionPoints = session.TaskRuntime.FactionPoints,
+            };
             string awardSource = $"task/{session.Role!.Id}/{id}/{next.CompleteTaskNum[id]}/" +
                 $"{session.Daily?.DailyEpoch ?? 0}/{session.Daily?.WeeklyEpoch ?? 0}";
             if (!await _character.ApplyAwardAsync(session, plan, def.Exp, costs, next.ToByteArray(),
@@ -611,7 +651,7 @@ public sealed partial class TaskService
         }
         catch (AwardResolutionException e)
         {
-            _log.LogWarning("Task {Task} reward held: {Reason}", id, e.Message);
+            LogHeldOnce(session, id, "reward held: " + e.Message);
             return ErrorCodes.TaskRequirements;
         }
         catch (Exception e) when (daily != null || _roles.HasTaskFollowup(session.Role!.Id))
@@ -623,6 +663,8 @@ public sealed partial class TaskService
         if (daily?.MirrorChanged == true && SyncDailyDelivery is { } sync) await sync(session);
         if (cutScene) session.InCutScene = true;
         if (deliveredPlan != null) foreach (var handler in QuestDelivered) handler(session, id, deliveredPlan);
+        foreach (long activity in guildActivities)
+            foreach (var handler in GuildActivityJoined) handler(session, activity);
         _log.LogInformation("{Name} delivers task {Task} {TaskName}: exp {Exp}", session.Role?.Name, id,
             _data.TextOf(_data.Row("TaskConfig", id)!.Value, "_iName"), def.Exp);
         return 0;
@@ -651,7 +693,7 @@ public sealed partial class TaskService
             }
         }
         return accepted + AcceptGrowthTitle(session) + AcceptGrowthClass(session) + AcceptActivityTasks(session)
-            + AcceptChickenTasks(session);
+            + AcceptChickenTasks(session) + AcceptTavernTasks(session) + AcceptRootTasks(session) + AcceptMiscTasks(session);
     }
 
     private bool Ready(GameSession session, TaskDef def) =>
@@ -662,6 +704,7 @@ public sealed partial class TaskService
     {
         session.Tasks!.Infos[id] = NewInfo(id, Running);
         StartLoginTargets(session, id);
+        StartMiscTargets(session, id);
         // Same current-step selection as LC_TaskHelper.DealAcception (inferred for server host).
         // Extra slots are retained, never treated as sequential instructions.
         EvaluatePassive(session);
@@ -669,7 +712,9 @@ public sealed partial class TaskService
         var info = session.Tasks.Infos[id];
         int step = Enumerable.Range(0, def.Targets.Length).FirstOrDefault(i => info.CompleteNum[i] != Required(session, def.Targets[i]), -1);
         if (step >= 0 && step < def.AcceptActions.Length && ServerOpcode(def.AcceptActions[step]) == 621) session.InCutScene = true;
-        _log.LogInformation("{Name} accepts task {Task} {TaskName}", session.Role?.Name, id, _data.TextOf(_data.Row("TaskConfig", id)!.Value, "_iName"));
+        // The 53 hidden Connect quests start together at login; at Information they would fill a /bug report's context.
+        _log.Log(def.Type == ConnectTaskType ? LogLevel.Debug : LogLevel.Information, "{Name} accepts task {Task} {TaskName}",
+            session.Role?.Name, id, _data.TextOf(_data.Row("TaskConfig", id)!.Value, "_iName"));
     }
 
     private TaskInfo NewInfo(long id, TaskState status)
@@ -696,7 +741,7 @@ public sealed partial class TaskService
             {
                 var t = def.Targets[i];
                 if (!Supported(t)) { info.CompleteNum[i] = 0; continue; }
-                long value = PassiveValue(session, t);
+                long value = TavernStay(session, def, t) is var stay and >= 0 ? stay : PassiveValue(session, t);
                 if (value < 0) continue;
                 info.CompleteNum[i] = Math.Min(Required(session, t), value);
             }
@@ -738,7 +783,7 @@ public sealed partial class TaskService
         var children = new Dictionary<long, List<long>>();
         foreach (var def in defs.Values)
             foreach (var pre in def.Pre)
-                (children.TryGetValue(pre, out var list) ? list : children[pre] = new()).Add(def.Id);
+                (children.TryGetValue(pre, out var list) ? list : children[pre] = []).Add(def.Id);
         _children = children;
         _defs = defs;
         _log.LogInformation("Tasks: {Count} TaskConfig rows", defs.Count);
@@ -747,13 +792,12 @@ public sealed partial class TaskService
 
     private static long[] Longs(JsonElement row, string field) =>
         row.TryGetProperty(field, out var a) && a.ValueKind == JsonValueKind.Array
-            ? a.EnumerateArray().Select(e => (long)(GameData.Number(e) ?? 0)).ToArray() : [];
+            ? [.. a.EnumerateArray().Select(e => (long)(GameData.Number(e) ?? 0))] : [];
 
     private static long First(JsonElement row, string field) => Longs(row, field) is [var first, ..] ? first : 0;
 
     private static long[][] Targets(JsonElement row) =>
         row.TryGetProperty("_kProgressTarget", out var a) && a.ValueKind == JsonValueKind.Array
-            ? a.EnumerateArray().Where(t => t.ValueKind == JsonValueKind.Array && t.GetArrayLength() > 0)
-                .Select(t => t.EnumerateArray().Select(e => (long)(GameData.Number(e) ?? 0)).ToArray()).ToArray()
+            ? [.. a.EnumerateArray().Where(t => t.ValueKind == JsonValueKind.Array && t.GetArrayLength() > 0).Select(t => t.EnumerateArray().Select(e => (long)(GameData.Number(e) ?? 0)).ToArray())]
             : [];
 }

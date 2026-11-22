@@ -66,7 +66,7 @@ public sealed class CardRulesTests : IAsyncLifetime
     private async Task Gm(string account, string command)
     {
         using var http = new HttpClient();
-        (await http.PostAsync($"{_httpUrl}/ro3emu/gm?account={account}", new StringContent(command))).EnsureSuccessStatusCode();
+        (await http.PostAsync($"{_httpUrl}/ro3emu/gm?account={account}", Operator.Command(command))).EnsureSuccessStatusCode();
     }
 
     private Task<T> OnLoop<T>(Func<T> action) => Service<GameLoop>().InvokeAsync(() => Task.FromResult(action()));
@@ -127,7 +127,7 @@ public sealed class CardRulesTests : IAsyncLifetime
             await Service<GameLoop>().InvokeAsync(() =>
             {
                 var card = session.Items.Single(i => i.Entry == flashable);
-                card.Attrs ??= new();
+                card.Attrs ??= [];
                 card.Attrs[530] = 1;
                 Service<ItemStore>().Update(card);
                 return Task.CompletedTask;
@@ -178,6 +178,31 @@ public sealed class CardRulesTests : IAsyncLifetime
         Assert.Equal(3, (await Next(alice, CardService.SwitchPlan, CardSwitchPlanResp.Parser)).CurrentPlan);
         Assert.Single(session.Items, i => i.Entry == sameName && i.Grid < 0);
         Assert.Equal(2, session.Items.Where(i => i.Entry == sameName).Sum(i => i.Stack));
+    }
+
+    [ClientDataFact]
+    public async Task CostumeSocketsOpenAtTheirConditionAndTakeTheirCardParts()
+    {
+        // EquipGridConfig _iID 8/9/10 (Head/Face/Mouth, category 3) open socket 1 by 4000007/8/9 = base level 20;
+        // card parts 7/8/9 (HeadAccessory/FaceAccessory/MouthAccessory) go there.
+        const int head = 1420700, face = 1430800, mouth = 1430900; // Card: Willow, Sketch Card: Orc Hero / Moonlight Flower
+        await using var alice = await InWorld("Alice");
+        var session = Session("Alice");
+        await Gm("alice", $"!item {head} 1");
+        await Gm("alice", $"!item {face} 1");
+        await Gm("alice", $"!item {mouth} 1");
+        long Guid(int entry) => session.Items.Single(i => i.Entry == entry && i.Grid == 0).Guid;
+
+        Assert.Equal(ErrorCodes.SlotSealed, await Insert(alice, 8, 1, Guid(head)));
+        await Gm("alice", "!lvl 20");
+        Assert.Equal(ErrorCodes.EquipSlot, await Insert(alice, 9, 1, Guid(head))); // a head card does not fit the face grid
+        Assert.Equal(ErrorCodes.SlotSealed, await Insert(alice, 8, 2, Guid(head))); // _kSocketOpen2 0: never
+        Assert.Equal(0, await Insert(alice, 8, 1, Guid(head)));
+        Assert.Equal(0, await Insert(alice, 9, 1, Guid(face)));
+        Assert.Equal(0, await Insert(alice, 10, 1, Guid(mouth)));
+        Assert.Equal(head, session.Items.Single(i => i.Grid == CharacterService.CardGrid(8, 1)).Entry);
+        Assert.Equal(face, session.Items.Single(i => i.Grid == CharacterService.CardGrid(9, 1)).Entry);
+        Assert.Equal(mouth, session.Items.Single(i => i.Grid == CharacterService.CardGrid(10, 1)).Entry);
     }
 
     [ClientDataFact]

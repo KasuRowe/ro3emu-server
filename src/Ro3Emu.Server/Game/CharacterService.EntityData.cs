@@ -20,7 +20,7 @@ public sealed partial class CharacterService
     public void Refresh(GameSession session)
     {
         var stats = Stats(session);
-        session.EntityProperties = PropertyIds(stats).Select(id => (Id: (long)id, Value: stats[id])).ToArray();
+        session.EntityProperties = [.. PropertyIds(stats).Select(id => (Id: (long)id, Value: stats[id]))];
         session.EquipLook = EquipInfo(session);
         session.Speed = stats[Speed];
     }
@@ -88,6 +88,7 @@ public sealed partial class CharacterService
 
         var sheet = EquipmentStunts.ApplyConversions(session, raw, data);
         if (matchAttributes == null) sheet = EmblemService.ApplyResonanceConversions(session, raw, sheet, data);
+        sheet = ApplySpeedOverflow(raw, sheet);
         long maxHp = sheet[MaxHp], maxSp = sheet[MaxSp];
         sheet[Hp] = Math.Clamp(session.CurrentHp ?? maxHp, 0, maxHp);
         sheet[Sp] = Math.Clamp(session.CurrentSp ?? maxSp, 0, maxSp);
@@ -100,6 +101,33 @@ public sealed partial class CharacterService
             }
         sheet[Lv] = p.Level;
         return sheet;
+    }
+
+    /// <summary>
+    /// Speed past its cap turns into damage: ASPD (115) above FinalAtkSpdThdAndCastSpdThd[0] (500) adds Physical ATK%
+    /// (OverflowAtkSpd2PhysDmgR [115, 1, 1034, 10, 2000]) and cast speed (116) above [1] (400) adds Magic ATK%
+    /// (OverflowCastSpd2MagicDmgR [116, 1, 1044, 10, 2000]): every step of excess gives perStep, up to the cap. The
+    /// client's own tooltips say so (AttributeConfig 115/116 _kTips: "Every 1 excess ASPD is converted to 0.1% Physical
+    /// ATK (Max: 20%)") and its panel shows the excess (LC_PlayerInfoHelper._doFormulaOverThreshold).
+    /// </summary>
+    internal StatSheet ApplySpeedOverflow(Dictionary<int, double> raw, StatSheet sheet)
+    {
+        var parameters = data.Table("PublicParamConfig");
+        if (!parameters.TryGetValue("FinalAtkSpdThdAndCastSpdThd", out var limits) || limits.ValueKind != JsonValueKind.Array
+            || limits.GetArrayLength() < 2) return sheet;
+        bool changed = false;
+        foreach (var (key, index) in new[] { ("OverflowAtkSpd2PhysDmgR", 0), ("OverflowCastSpd2MagicDmgR", 1) })
+        {
+            if (!parameters.TryGetValue(key, out var rule) || rule.ValueKind != JsonValueKind.Array || rule.GetArrayLength() < 5
+                || GameData.Number(limits[index]) is not { } threshold) continue;
+            var r = rule.EnumerateArray().Select(v => GameData.Number(v) ?? 0).ToArray();
+            (int source, double step, int target, double perStep, double cap) = ((int)r[0], r[1], (int)r[2], r[3], r[4]);
+            double excess = sheet[source] - threshold;
+            if (excess <= 0 || step <= 0) continue;
+            raw[target] = raw.GetValueOrDefault(target) + Math.Min(Math.Floor(excess / step) * perStep, cap);
+            changed = true;
+        }
+        return changed ? StatCalculator.Compute(raw, data) : sheet;
     }
 
     /// <summary>The character's own raw contributions (gear, cards, talents, buffs, level and job rows, conversions).</summary>
@@ -212,18 +240,26 @@ public sealed partial class CharacterService
     public Func<GameSession, long>? TitleOf { get; set; }
 
     /// <summary>Configured contributions from other owned systems (pet lineup/collection).</summary>
-    public List<Func<GameSession, IEnumerable<(long Id, double Value)>>> ExtraAttributes { get; } = new();
+    public List<Func<GameSession, IEnumerable<(long Id, double Value)>>> ExtraAttributes { get; } = [];
 
     /// <summary>A match owner's replacement build (null: the character's own), e.g. a Survivor Battle career.</summary>
     public Func<GameSession, IReadOnlyList<(long Id, double Value)>?>? MatchAttributes { get; set; }
 
     /// <summary>Runtime properties such as an absorb shield, projected on full stats and late AOI snapshots.</summary>
-    public List<Func<GameSession, IEnumerable<(int Id, long Value)>>> DynamicProperties { get; } = new();
+    public List<Func<GameSession, IEnumerable<(int Id, long Value)>>> DynamicProperties { get; } = [];
 
     /// <summary>Set by BuffService: puts a buff on the player (item use action 203).</summary>
     public Func<GameSession, int, int, Task>? GiveBuff { get; set; }
 
-    private async Task SendStatsAsync(GameSession session)
+    /// <summary>
+    /// EAttrModType.EAttrModTypeBase in 31008 attrModTypes: the client (LC_DAL_PlayerInfo._changeProperty) then floats
+    /// each changed attribute ("HP 37" with an up arrow, UI_Sys_Main_PowerChangeWidget). It shows the popups only for
+    /// types listed in PublicParamConfig.AttrChangeCoverdType, which includes 0.
+    /// </summary>
+    private const int AttrModTypeBase = 0;
+
+    /// <param name="showChange">Base level up or committed stat points: the client floats the attribute changes.</param>
+    private async Task SendStatsAsync(GameSession session, bool showChange = false)
     {
         var oldIds = session.EntityProperties.Select(p => (int)p.Id).ToHashSet();
         Refresh(session);
@@ -235,7 +271,9 @@ public sealed partial class CharacterService
             all.Propertys.Add(new Property { PropertyId = id, Data = value, BaseData = stats.Base.GetValueOrDefault(id, value), Vd64 = value });
             session.SentPropertyIds.Add(id);
         }
-        await session.SendGameAsync(OnePropertyChange, new Romsg.OnePropertyChange { Property = all });
+        var change = new Romsg.OnePropertyChange { Property = all };
+        if (showChange) change.AttrModTypes.Add(AttrModTypeBase);
+        await session.SendGameAsync(OnePropertyChange, change);
 
         var aoi = new AOIAttrChange { EntityUuid = (ulong)session.Role.Id };
         foreach (var id in AoiProperties) aoi.Property.Add(new AoIProperty { Idx = id, Data = stats[id], BaseData = stats[id] });
@@ -252,7 +290,7 @@ public sealed partial class CharacterService
         if (hp is { } h) session.CurrentHp = Math.Clamp(h, 0, before[MaxHp]);
         if (sp is { } s) session.CurrentSp = Math.Clamp(s, 0, before[MaxSp]);
         var stats = Stats(session);
-        session.EntityProperties = PropertyIds(stats).Select(id => (Id: (long)id, Value: stats[id])).ToArray();
+        session.EntityProperties = [.. PropertyIds(stats).Select(id => (Id: (long)id, Value: stats[id]))];
         var all = new AllProperty { EntityID = session.Role!.Id };
         var aoi = new AOIAttrChange { EntityUuid = (ulong)session.Role.Id };
         foreach (var id in new[] { Hp, Sp })

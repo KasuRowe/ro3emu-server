@@ -237,7 +237,7 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
     private void ValidateRewardShape()
     {
         if ((mutation.CommandKind == "world-revive" && mutation.Goods.Count != 0) ||
-            (mutation.CommandKind != "world-revive" && mutation.Costs.Count != 0))
+            (mutation.CommandKind is not ("world-revive" or "gather-yield") && mutation.Costs.Count != 0))
             throw new InvalidOperationException("E04 reward command has unsupported costs or goods.");
         var taskProgress = child.Parts.OfType<KillTaskProgressPlan>().SingleOrDefault();
         var requiredRoles = new[] { mutation.ActorRoleId }
@@ -280,7 +280,7 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
             ? true // The ordered typed grammar below validates the optional kill/card/AFK children.
             : actualColumns.SequenceEqual(requiredColumns.Concat(cardColumns));
         string[] allowedColumns = mutation.CommandKind == "monster-kill"
-            ? ["library", "task_followup", "tower", "tasks", "wild_afk", "area_concur"]
+            ? ["library", "task_followup", "tower", "tasks", "wild_afk", "area_concur", "life_restrict"]
             : mutation.CommandKind is "gather-yield" or "dungeon-reward"
                 ? [.. requiredColumns, "library", "task_followup"] : requiredColumns;
         var activation = extra.OfType<DungeonObligationActivatePlan>().SingleOrDefault();
@@ -293,9 +293,12 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
                 index++;
                 if (index >= ordinaryExtra.Length || ordinaryExtra[index++] is not TowerFirstPassWritePlan) return false;
             }
-            if (index < ordinaryExtra.Length && ordinaryExtra[index] is RoleBlobWritePlan { Column: "wild_afk" }) index++;
+            bool fieldKill = index < ordinaryExtra.Length && ordinaryExtra[index] is RoleBlobWritePlan { Column: "wild_afk" };
+            if (fieldKill) index++;
             // Monster Hunt kill counters (MonsterHuntService), staged after the AFK child.
             if (index < ordinaryExtra.Length && ordinaryExtra[index] is RoleBlobWritePlan { Column: "area_concur" }) index++;
+            // A Lost Note spends a daily gathering restriction in the same field-kill receipt.
+            if (fieldKill && index < ordinaryExtra.Length && ordinaryExtra[index] is RoleBlobWritePlan { Column: "life_restrict" }) index++;
             if (index < ordinaryExtra.Length && ordinaryExtra[index] is RoleBlobWritePlan { Column: "library" })
             {
                 index++;
@@ -383,6 +386,7 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
                 var reason = delta < 0
                     ? mutation.CommandKind switch
                     {
+                        "gather-yield" => EconomyReason.LifeCost,
                         "world-revive" or "cd13e/tower-milestone" => EconomyReason.ItemUse,
                         "cd13e/quest-award" or "cd13e/achievement-award" or "cd13e/advguild-award" or "cd13e/monsterhunt-award" or "cd13e/guild-award" or "cd13e/growthclass-award" or "cd13e/library-award" or "cd13e/firstheart-award" or "cd13e/daily-stage" or
                             "cd13e/journey-victory" => EconomyReason.OwnedAwardCost,
@@ -550,6 +554,9 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
 
     internal static object?[] DecodeChildReceipts(byte[] payload)
     {
+        // ReceiptRetention dropped them: the operation committed before the retention window and is not answered again.
+        if (ReceiptBlobs.IsCompacted(payload))
+            throw new EconomyOperationConflictException("The operation committed before the receipt retention window; its results are no longer kept.");
         using var stream = new MemoryStream(payload, writable: false);
         using var reader = new BinaryReader(stream, Encoding.UTF8);
         int count = reader.ReadInt32();

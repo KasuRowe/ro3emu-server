@@ -239,7 +239,7 @@ public sealed class CharacterTests : IAsyncLifetime
         var points = await Next(alice, CharacterService.BaseAttrSync, BaseAttrInfoIncrement.Parser, m => !m.SyncAllMark);
         Assert.Equal(48 + 8 * 2 + 4, points.AllPlanBaseProperty[0].Inc.AttrPoints); // BaseLvConfig: lv2-9 +2, lv10 +4
 
-        // STR 1 -> 5 costs 4 x 2 (BasePointConfig); a value lower than now is refused.
+        // STR 1 -> 5 costs 4 x 2 (BasePointConfig); the panel can then lower it again.
         var req = new AllocateAttrPointReq { PlanIndex = 0 };
         foreach (var (stat, value) in new[] { (1, 5), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1) }) req.Points[stat] = value;
         await alice.SendGameAsync(CharacterService.AllocateAttrPoints, req);
@@ -253,7 +253,11 @@ public sealed class CharacterTests : IAsyncLifetime
 
         req.Points[1] = 2;
         await alice.SendGameAsync(CharacterService.AllocateAttrPoints, req);
-        Assert.NotEqual(0, (await Next(alice, CharacterService.AllocateAttrPoints, AllocateAttrPointRsp.Parser)).Result);
+        var lowered = await Next(alice, CharacterService.AllocateAttrPoints, AllocateAttrPointRsp.Parser);
+        Assert.Equal(0, lowered.Result);
+        Assert.Equal(2, lowered.PlanBaseProperty.BaseProperty[1]);
+        Assert.Equal(2, lowered.PlanBaseProperty.UsedAttrPoints);
+        Assert.Equal(68 - 2, lowered.PlanBaseProperty.AttrPoints);
 
         await alice.SendGameAsync(CharacterService.ResetAttrPoints, new ResetAttrPointReq { PlanIndex = 0 });
         Assert.Equal(0, (await Next(alice, CharacterService.ResetAttrPoints, ResetAttrPointResp.Parser)).Result);
@@ -389,9 +393,9 @@ public sealed class CharacterTests : IAsyncLifetime
         Assert.True(removed.StoragePack.Inc.CardInfo[1].Del);
         Assert.Equal(0, (await Next(alice, CardService.SlotRemove, EquipmentCardRemoveResp.Parser)).Result);
 
-        await alice.SendGameAsync(CardService.LibraryCardUnlock, new LibraryCardUnlockReq { CardId = Lunatic });
-        var unlocked = await Next(alice, CardService.LibrarySync, DBLibraryInfoIncrement.Parser, m => !m.SyncAllMark);
-        Assert.True(unlocked.Cards[Lunatic].Inc.Unlock);
+        // Obtaining it collected it: the client has no request for that (CardService.QueueCollection).
+        await Next(alice, CardService.LibrarySync, DBLibraryInfoIncrement.Parser,
+            m => m.Cards.TryGetValue(Lunatic, out var card) && (card.All?.Unlock == true || card.Inc?.Unlock == true));
     }
 
     [ClientDataFact]
@@ -584,12 +588,12 @@ public sealed class CharacterTests : IAsyncLifetime
             plan.ManualLoadSkill.Add(new SkillData { SkillId = 10000, SkillLevel = 1 });
             return Task.CompletedTask;
         });
-        await Gm("alice", "!job 3100");
+        await Gm("alice", "!job 1100");
         await alice.SendGameAsync(1023, new PlayerAssetReq { AssetType = { 5 } });
-        var skills = await Next(alice, SkillService.SkillDataSync, DBSkillDataIncrement.Parser, m => m.SyncAllMark && m.CurrentAtkSkillId == 1300001);
-        Assert.Equal(1300001, skills.SkillWheel.All.AtkSkillId); // JobConfig 3100 _kSkillNormalID
+        var skills = await Next(alice, SkillService.SkillDataSync, DBSkillDataIncrement.Parser, m => m.SyncAllMark && m.CurrentAtkSkillId == 1001001);
+        Assert.Equal(1001001, skills.SkillWheel.All.AtkSkillId); // JobAttackConfig for job 1100
         Assert.DoesNotContain(skills.SkillWheel.All.WhellSkills.Values, slot => slot.SkillConfigId == 1000001);
-        Assert.Equal(1300001, skills.SkillWheel.All.WhellSkills[1].SkillConfigId);
+        Assert.Equal(1001001, skills.SkillWheel.All.WhellSkills[1].SkillConfigId);
     }
 
     [ClientDataFact]
@@ -617,7 +621,7 @@ public sealed class CharacterTests : IAsyncLifetime
 
         await Gm("alice", "!job 1100");
         var swordman = await Next(alice, SkillService.SkillDataSync, DBSkillDataIncrement.Parser, m => !m.SyncAllMark && m.HasCurrentAtkSkillId);
-        Assert.Equal(1100001, swordman.CurrentAtkSkillId); // JobConfig._kSkillNormalID
+        Assert.Equal(1001001, swordman.CurrentAtkSkillId); // JobAttackConfig for job 1100
 
         // Job 15 of rank 2 = 15 points (JobLvConfig 201..215); learn Bash level 3.
         var req = new SkillGrowthSkillPlanUpdateReq { Plan = 0 };
@@ -670,6 +674,58 @@ public sealed class CharacterTests : IAsyncLifetime
         var done = await Next(alice, GmCommands.GeneralProcGm, GeneralGMProcRsp.Parser);
         Assert.Equal(0, done.Result);
         Assert.Contains("20", done.ErrInfo);
+    }
+
+    [ClientDataFact]
+    public async Task StatPointPreviewFromEntitySelfMatchesTheCommittedStats()
+    {
+        await using var alice = await InWorld("Alice");
+        await Next(alice, CharacterService.BaseAttrSync, BaseAttrInfoIncrement.Parser);
+        var data = _app.Services.GetRequiredService<Ro3Emu.Server.Data.GameData>();
+        var self = alice.Self!.Property.ToDictionary(p => (int)p.Idx, p => (p.Data, p.BaseData));
+        // Novice lv1 MaxHP: raw 70 (AttriBaseLv 30 + VIT 1 * 40) before VIT's +0.2 %, final 71.
+        Assert.Equal((71, 70), self[101]);
+
+        // The panel's preview of STR 1 -> 5 and VIT 1 -> 5, before anything is sent.
+        var preview = ClientPointPreview(data, self, 1, 4).Concat(ClientPointPreview(data, self, 3, 4))
+            .ToDictionary(p => p.Key, p => p.Value);
+
+        var req = new AllocateAttrPointReq { PlanIndex = 0 };
+        foreach (var (stat, value) in new[] { (1, 5), (2, 1), (3, 5), (4, 1), (5, 1), (6, 1) }) req.Points[stat] = value;
+        await alice.SendGameAsync(CharacterService.AllocateAttrPoints, req);
+        Assert.Equal(0, (await Next(alice, CharacterService.AllocateAttrPoints, AllocateAttrPointRsp.Parser)).Result);
+        var committed = await Next(alice, CharacterService.OnePropertyChange, OnePropertyChange.Parser,
+            m => m.Property.Propertys.Any(p => p.PropertyId == 3 && p.Data == 5));
+        var after = committed.Property.Propertys.ToDictionary(p => (int)p.PropertyId, p => p.Data);
+        foreach (int root in new[] { 101, 103 }) // MaxHP, PATK
+            Assert.Equal(after[root], (long)Math.Ceiling(preview[root] - 1e-6));
+    }
+
+    /// <summary>
+    /// The client's preview of one base stat's change (LC_DAL_PlayerInfo._refreshFinalLocalVal, melee
+    /// AttributeConversionConfig._kAttribute1): each target gains coefficient * delta, then every touched group is
+    /// rebuilt from ServerAttrBaseInfo (baseData, or data when baseData is 0, _changeProperty) per _iCalculateType.
+    /// Returns the previewed value of each group root (dataType 0 roots only: the ones compared).
+    /// </summary>
+    private static Dictionary<int, double> ClientPointPreview(
+        Ro3Emu.Server.Data.GameData data, Dictionary<int, (long Data, long Base)> self, int stat, int delta)
+    {
+        double Scale(int id, double v) => Ro3Emu.Server.Data.Config.AttributeConfig.Get(data, id)?.DataType switch
+        { 1 => v / 10000, 2 => v / 100, _ => v };
+        double ServerBase(int id) => self.TryGetValue(id, out var p) ? (p.Base != 0 ? Scale(id, p.Base) : p.Data) : 0;
+        var add = new Dictionary<int, double>();
+        foreach (var pair in Ro3Emu.Server.Data.Config.AttributeConversionConfig.Get(data, stat)!.Value.Attribute1)
+            add[(int)pair[0]] = add.GetValueOrDefault((int)pair[0]) + Scale((int)pair[0], pair[1]) * delta;
+        var rows = data.Table("AttributeConfig").Values.Select(r => new Ro3Emu.Server.Data.Config.AttributeConfig(r)).ToList();
+        var preview = new Dictionary<int, double>();
+        foreach (int root in add.Keys.Select(id => (int)Ro3Emu.Server.Data.Config.AttributeConfig.Get(data, id)!.Value.PreAttri).Distinct())
+        {
+            var b = new double[7];
+            foreach (var m in rows.Where(r => r.PreAttri == root))
+                b[m.CalculateType] += ServerBase((int)m.Id) + add.GetValueOrDefault((int)m.Id);
+            preview[root] = b[1] * (1 + b[2] + b[6]) * (1 + b[4]) + b[3];
+        }
+        return preview;
     }
 
     private static string RepoRoot()

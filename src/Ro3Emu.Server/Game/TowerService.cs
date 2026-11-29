@@ -106,11 +106,23 @@ public sealed partial class TowerService
         && s.SeasonState is { } state && state.SeasonId == _seasons.SeasonId && state.PlayBookId == _seasons.PlayBook
         && _functions.IsOpen(s, 89) && _functions.IsOpen(s, 5001);
 
-    /// <summary>PetFloorConfig is an array. Lookup and sorting use its explicit _iID / _iFloor domains.</summary>
-    private List<JsonElement> Floors()
+    /// <summary>PetFloorConfig is an array. Lookup and sorting use its explicit _iID / _iFloor domains. Built once per
+    /// playbook (and per loaded table): achievements read a role's cleared floor on every probe, and filtering and sorting
+    /// the table there each time took most of their tick at 500 players (LoadTest S3).</summary>
+    private (int PlayBook, object Table, IReadOnlyList<JsonElement> Rows, Dictionary<long, JsonElement> ById)? _floors;
+
+    private IReadOnlyList<JsonElement> Floors() => FloorTable().Rows;
+
+    private (int PlayBook, object Table, IReadOnlyList<JsonElement> Rows, Dictionary<long, JsonElement> ById) FloorTable()
     {
         int playBook = _seasons.PlayBook;
-        return [.. _data.Table("PetFloorConfig").Values.Where(r => FitsPlayBook(r, playBook)).OrderBy(r => GameData.Int(r, "_iFloor"))];
+        var table = _data.Table("PetFloorConfig");
+        if (_floors is { } cached && cached.PlayBook == playBook && ReferenceEquals(cached.Table, table)) return cached;
+        List<JsonElement> rows = [.. table.Values.Where(r => FitsPlayBook(r, playBook)).OrderBy(r => GameData.Int(r, "_iFloor"))];
+        var byId = new Dictionary<long, JsonElement>();
+        foreach (var row in rows) byId.TryAdd(GameData.Int(row, "_iID"), row);
+        _floors = (playBook, table, rows, byId);
+        return _floors.Value;
     }
 
     /// <summary>LC_SeasonHelper.GetMultiverseFitSeason: empty/[0], explicit membership, or [minimum,-1].</summary>
@@ -122,7 +134,7 @@ public sealed partial class TowerService
         return books.EnumerateArray().Any(b => GameData.Number(b) == playBook);
     }
 
-    private JsonElement? Floor(long id) => Floors().Where(r => GameData.Int(r, "_iID") == id).Select(r => (JsonElement?)r).FirstOrDefault();
+    private JsonElement? Floor(long id) => FloorTable().ById.TryGetValue(id, out var row) ? row : null;
     private int Cleared(GameSession s) => Floor(s.Tower!.LayerConfID) is { } f ? (int)GameData.Int(f, "_iFloor") : 0;
 
     /// <summary>The highest Spirit Tower floor this role has cleared (PetFloorConfig._iFloor of its record), 0 without one.</summary>
@@ -291,16 +303,18 @@ public sealed partial class TowerService
     }
 
     /// <summary>
-    /// A configured floor up to highest-clear + 1 may be entered/replayed (inferred accessibility policy).
-    /// Continuation requires a settled attempt and allocates another isolated instance (inferred), with the
-    /// isInClimTower flag matching the session. Success follows the shared 70010/30005 pipeline (inferred ordering).
+    /// A configured floor up to highest-clear + 1 may be entered/replayed (inferred accessibility policy). The first
+    /// entry follows the shared 70010/30005 pipeline (inferred ordering). A continuation (isInClimTower, after a settled
+    /// floor) resets the floor in place with 30124 instead, see <see cref="ResetFloorAsync"/>.
     /// </summary>
     public async Task StartAsync(GameSession s, ClimTowerStartReq req)
     {
         var floor = Floor(req.Layer);
+        // The Failed panel's Try Again is a continuation from the lost floor, where the challenger may lie dead.
+        bool deadRetry = s.Dead && s.TowerAttempt is { Settled: true } lost && s.InstanceId == lost.InstanceId;
         int error = !Open(s) ? ErrorCodes.FeatureUnavailable
             : s.SceneLoading ? ErrorCodes.SwitchingScenes
-            : s.Dead || s.InstanceId != 0 && s.TowerAttempt == null ? ErrorCodes.FeatureUnavailable
+            : s.Dead && !deadRetry || s.InstanceId != 0 && s.TowerAttempt == null ? ErrorCodes.FeatureUnavailable
             : floor == null ? ErrorCodes.Parameter
             : s.Progress!.Level < GameData.Int(floor.Value, "_iLevelLimit") ? ErrorCodes.FeatureUnavailable
             : GameData.Int(floor.Value, "_iFloor") > Cleared(s) + 1 ? ErrorCodes.Parameter
@@ -313,10 +327,18 @@ public sealed partial class TowerService
         if (error == 0 && (map?.Born == null || spawns == null || spawns.Count == 0)) error = ErrorCodes.SceneMissing;
         // Validate the real payout before permitting a clear; previews are never a fallback grant.
         if (error == 0 && Award(GameData.Int(floor!.Value, "_iFirstReward")) == null) error = ErrorCodes.FeatureUnavailable;
+        // Revive at full HP/SP in place, as the 30402 exit's return recovery would, before the next floor (inferred).
+        if (error == 0 && deadRetry)
+        {
+            if (!_combat.TryClaimRevive(s)) error = ErrorCodes.FeatureUnavailable;
+            else
+                try { if (_combat.CommitReviveClaim(s)) await _combat.PublishReviveAsync(s, null); }
+                finally { _combat.ReleaseReviveClaim(s); }
+        }
         await s.SendGameAsync(Start, new ClimTowerStartRes { Result = error });
         if (error != 0) return;
 
-        var room = _instances.Create(mapId, [s]);
+        var room = InPlace(s, mapId) is { } kept ? kept : _instances.Create(mapId, [s]);
         bool nextFloor = GameData.Int(floor!.Value, "_iFloor") == Cleared(s) + 1;
         long challengeMs = nextFloor ? s.Tower!.ChallengeTime : 0;
         var now = _clock.GetUtcNow();
@@ -328,9 +350,42 @@ public sealed partial class TowerService
             DamageRatio = DifficultyRatio(floor.Value, 215, challengeMs, now),
             Suppressed = Suppress(s, floor.Value, hpRatio),
         };
-        if (!await _instances.EnterAsync(room, s, reason: 4)) return;
-        s.TowerAttempt = attempt;
+        if (ReferenceEquals(room, s.TowerAttempt?.Room)) await ResetFloorAsync(s, attempt, map!.Born!.Value);
+        else
+        {
+            if (!await _instances.EnterAsync(room, s, reason: 4)) return;
+            s.TowerAttempt = attempt;
+        }
         _log.LogInformation("{Name} starts tower config {Floor} instance {Instance}", s.Role!.Name, req.Layer, attempt.InstanceId);
+    }
+
+    /// <summary>The settled floor's room when the next attempt is on the same map, which it then reuses.</summary>
+    private InstanceService.Room? InPlace(GameSession s, long mapId) =>
+        s.TowerAttempt is { Settled: true } previous && s.InstanceId == previous.InstanceId && previous.Room.SceneEntry == mapId
+        && s.SceneEntry == mapId && !previous.Room.Closed && ReferenceEquals(_instances.Find(previous.InstanceId), previous.Room)
+            ? previous.Room : null;
+
+    /// <summary>
+    /// The next floor, a replay or Try Again from inside the tower: 30124 DungeonResetNtf on the same scene, then the
+    /// floor starts as at a 30005. The client keeps its scene for it: LC_ClimbTowerHelper sends 32801 with
+    /// isInClimTower and marks the current scene (SetPlayCameraFxOnInit, read by LC_DunGeon_ClimbTower at the next
+    /// 30401), and LC_Scene_Sync._dungeonResetNtf reloads the scene and raises Scene.ResetDungeon. A 70010 switch would
+    /// end auto battle: GameLogic's Unit.SwitchScene handler turns isAutoBattle off.
+    /// <para>The reset alone leaves auto battle paused: LC_Actor_AutoAttack._resetScene, for
+    /// DungeonConfig._kResetChangeAutoBattle [1, point] (2100001: [1, 27], the 起始点 start point of
+    /// sc_pm_pata_001_dg01_sceneeditor), caches that point and calls PauseAutoAttack. Only _refreshAutoPathCache walks
+    /// there and resumes it on arrival (m_fFindPathBack = ResumeAutoAttack, bResetAnchor), and it runs on
+    /// Unit.LocalPlayerGridChange alone, which a walk across a grid (LC_Movement_AStarAgentNew) or a server move of the
+    /// controlled unit (LC_Scene_Sync._syncUnitMoveState, MOVEMENT_CHANGE) raises. So the player is put back on the
+    /// born point he entered on, with a same-map teleport after the 30124. The born point as the target is
+    /// (inferred); that the client needs a server move here is not.</para>
+    /// </summary>
+    private async Task ResetFloorAsync(GameSession s, Attempt attempt, MapPoint born)
+    {
+        s.TowerAttempt = attempt; // the settled floor's pending spawns and deadline lapse (Active)
+        await s.SendGameAsync(DungeonService.Reset, new DungeonResetNtf());
+        await _scene.TeleportInMapAsync(s, born);
+        await LoadedAsync(s);
     }
 
     /// <summary>Tuple delay is milliseconds from scene readiness; each occurrence expands all group points (inferred).</summary>

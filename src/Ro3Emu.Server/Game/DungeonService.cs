@@ -3,6 +3,7 @@ using Google.Protobuf;
 using Romsg;
 using Ro3Emu.Server.Accounts;
 using Ro3Emu.Server.Data;
+using Ro3Emu.Server.Data.Config;
 using Ro3Emu.Server.Maps;
 
 namespace Ro3Emu.Server.Game;
@@ -92,6 +93,11 @@ public sealed partial class DungeonService
         this._scenes = scene;
         this._world = world;
         this._vehicles = vehicles;
+        // A rider's client reports the carrier's walk; a sliding client moves faster than it walks (DungeonService.Slide).
+        scene.WalkOnRide = s => vehicles.IsSeatedOnSceneActor(s) || Sliding(s);
+        vehicles.ExitHeld = RideHolds;
+        combat.GrantedSkill.Add(FiresCannon);
+        combat.AimsFromSeat = FiresCannon;
         gm.Register("actors", "[npcId | walk <x> <z> | use] (scripted scene test aid: the step's scene actors, jump beside one, arrive at x z as a walk would, or complete the step server-side)", ActorsGmAsync);
         WireRaidTrials(combat, gm);
         teams.MultiDungeonInfo = TeamDungeonInfo;
@@ -99,6 +105,7 @@ public sealed partial class DungeonService
         combat.IncomingDamageAdjusters.Add((m, s, _, damage) => Task.FromResult(BondDamage(s, m, damage, incoming: true)));
         scene.Loaded.Add(LoadedAsync);
         scene.Leaving.Add(AbandonAsync);
+        scene.Leaving.Add(StopSlideAsync);
         combat.Killed.Add(KilledAsync);
         combat.BeforeKilled.Insert(0, FreezeTerminalKillAsync);
         combat.PlayerDied.Add(PlayerDiedAsync);
@@ -111,6 +118,12 @@ public sealed partial class DungeonService
 
     public sealed class Attempt
     {
+        /// <summary>Who sits on a scene actor now (a ride, DungeonService.Ride), with the seat's token.</summary>
+        internal Dictionary<GameSession, long> Riders { get; } = [];
+
+        /// <summary>The ride its seated rider drives now (DungeonService.Ride), null when none.</summary>
+        internal Drive? Driving { get; set; }
+
         public required InstanceService.Room Room { get; init; }
         public required DungeonCatalog.Plan Plan { get; init; }
         public required long Leader { get; init; }
@@ -125,7 +138,6 @@ public sealed partial class DungeonService
         /// <summary>The completing events a step with "all" has seen so far.</summary>
         public HashSet<(ReconstructedDungeons.TriggerKind Kind, long Id)> StepSeen { get; } = [];
         /// <summary>A scripted step's strikes taken so far, by monster uid.</summary>
-        public Dictionary<long, int> Struck { get; } = [];
         /// <summary>A step's own timers' generation: each step (and each new hide-and-seek game) starts a new one, so a
         /// stale timer does nothing.</summary>
         public int StepGeneration { get; set; }
@@ -165,6 +177,8 @@ public sealed partial class DungeonService
         public bool Spawning { get; set; }
         /// <summary>The current scripted step got one of its completing client events (DungeonService.Scripted).</summary>
         public bool StepDone { get; set; }
+        /// <summary>The wave whose scripted step was completed, so its counter reads full and the next one's does not.</summary>
+        public int GoalFullWave { get; set; } = -1;
         /// <summary>A Realm of the Gods raid waits in its preparation phase (DungeonService.RealmOfGods).</summary>
         public bool Preparing { get; set; }
         /// <summary>The boss's Sacred Blessing level (TenGameplayBuffConfig row) active for this run, fixed at its start.</summary>
@@ -326,7 +340,7 @@ public sealed partial class DungeonService
         // Revalidate everyone after the last confirmation; no member can enter dead/offline/in another scene.
         foreach (var member in p.Members)
         {
-            error = _sessions.All().Contains(member) ? Admission(member, p.Plan, continuation: true) : ErrorCodes.PlayerOffline;
+            error = _sessions.Contains(member) ? Admission(member, p.Plan, continuation: true) : ErrorCodes.PlayerOffline;
             if (error != 0) { await CancelAsync(p, error, member.Role?.Id ?? 0); return; }
         }
         p.Closed = true;
@@ -466,6 +480,7 @@ public sealed partial class DungeonService
         if (a.Dracula is { } dracula) snapshot.Vars.Add(dracula.Vars());
         if (FunctionButtons(a) is { } buttons) snapshot.Vars.Add(buttons);
         if (GuideWays(a) is { } ways) snapshot.Vars.Add(ways);
+        if (Resurrections(a) is { } revives) snapshot.Vars.Add(revives);
         if (a.Preparing)
         {
             // (inferred) The preparation phase is the map's initializing state, ending when the boss fight begins.
@@ -511,8 +526,10 @@ public sealed partial class DungeonService
         var v = new DungeonVar { VarId = 10003 };
         if (Step(a) is { } step && size == 0)
         {
-            // A scripted step: its configured counter, or the events an "all" step has seen (inferred).
-            v.Vi64.Add(step.All ? [a.StepSeen.Count, step.Complete.Count] : [step.Goal.Done, step.Goal.Total]);
+            // A scripted step: its configured counter, or the events an "all" step has seen (inferred). A step that was
+            // completed reads full, or the tracker keeps "Open the treasured chest (0/1)" until the scene ends.
+            bool completed = a.GoalFullWave == a.Wave;
+            v.Vi64.Add(step.All ? [a.StepSeen.Count, step.Complete.Count] : [completed ? step.Goal.Total : step.Goal.Done, step.Goal.Total]);
             return v;
         }
         v.Vi64.Add([Math.Clamp(a.Killed.Count - a.WaveBase, 0, size), size]);
@@ -619,7 +636,7 @@ public sealed partial class DungeonService
         foreach (var spawn in a.Plan.Waves[a.Wave].Spawns)
         {
             if (a.Settled || a.Room.Closed) { a.Spawning = false; return; }
-            var monster = await _instances.SpawnAsync(a.Room, spawn.NpcId, spawn.Point);
+            var monster = await _instances.SpawnAsync(a.Room, spawn.NpcId, spawn.Point, grounded: spawn.Route == null);
             if (a.Settled || a.Room.Closed)
             {
                 a.Spawning = false;
@@ -628,6 +645,11 @@ public sealed partial class DungeonService
             }
             if (monster == null) { a.Spawning = false; await SettleAsync(a, false); return; }
             a.Spawned++;
+            if (spawn.Route is { } route)
+            {
+                await FlyAsync(a, monster, route);
+                continue;
+            }
             // Multi-bosses retain their AI instead of being ordered to attack on scene load. In Culvert the
             // born point 15 is 15m from monster point 19; NPC 4300000/1 uses non-roaming AI 25000001 and
             // RaidFive_Boss00[easy], whose server script is absent. Waiting for a player hit/taunt is an
@@ -724,14 +746,26 @@ public sealed partial class DungeonService
     /// <summary>The run revives this role without using a count: OnClickRevive [0], or its timed [2,n] request pending.</summary>
     private static bool ReviveIsFree(Attempt a, long roleId) => ImmediateRevive(a) || a.AutoReviveAt.ContainsKey(roleId);
 
-    /// <summary>All resurrection sources obey the active dungeon's click-revive allowance, as ReviveAsync reads it.</summary>
+    // A NoRevive boss room (Phantom Realm, TenGameplayBossConfig) refuses the dead player's own revive (ErrorCodeConfig
+    // 554 "Manual Revive is not allowed in this area"), not a teammate's: the boss's _iOriginalReviveNum plus the Divine
+    // Blessing's _iAddReviveNum is the party's count (Localization_en: "increases the number of party Revives available
+    // in the Dungeon"; ErrorCodeConfig 570 "Not enough party Revive attempts remaining"). The whole room shares it, one
+    // count per revive (inferred).
+    private static bool PartyRevives(Attempt a) => a.Plan.Boss != null && new DungeonConfig(a.Plan.Config).ReviveTrigger == NoRevive;
+    private static int PartyRevivesLeft(Attempt a) => a.Plan.Boss is { } boss
+        ? Math.Max(0, (int)new TenGameplayBossConfig(boss).OriginalReviveNum) + BlessingRevives(a) - a.RevivesUsed.Values.Sum() : 0;
+    private const int NoRevive = 2; // Lua_GameDefine enum_ReviveTriggerType.NoRevive
+
+    /// <summary>All resurrection sources obey the active dungeon's click-revive allowance, as ReviveAsync reads it, or in
+    /// a NoRevive boss room the party's count.</summary>
     public int ExternalReviveError(GameSession s)
     {
         if (!s.Dead) return ErrorCodes.TargetAlive;
         if (s.DungeonAttempt == null) return 0;
         var a = Active(s);
-        return a == null || s.Role == null || a.Reviving.Contains(s)
-            || !ReviveIsFree(a, s.Role.Id) && a.RevivesUsed.GetValueOrDefault(s.Role.Id) >= ReviveLimit(a)
+        if (a == null || s.Role == null || a.Reviving.Contains(s)) return ErrorCodes.FeatureUnavailable;
+        if (PartyRevives(a)) return PartyRevivesLeft(a) > 0 ? 0 : ErrorCodes.PartyRevivesUsedUp;
+        return !ReviveIsFree(a, s.Role.Id) && a.RevivesUsed.GetValueOrDefault(s.Role.Id) >= ReviveLimit(a)
             ? ErrorCodes.FeatureUnavailable : 0;
     }
 
@@ -745,8 +779,23 @@ public sealed partial class DungeonService
         a.AutoReviveAt.Remove(s.Role.Id); // or the next death keeps this one's time (PlayerDiedAsync TryAdd)
     }
 
-    public Task PublishExternalReviveAsync(GameSession s) => s.Role != null && Active(s) is { } a
-        ? SendReviveInfoAsync(s, a) : Task.CompletedTask;
+    public async Task PublishExternalReviveAsync(GameSession s)
+    {
+        if (s.Role == null || Active(s) is not { } a) return;
+        await SendReviveInfoAsync(s, a);
+        if (Resurrections(a) is { } revives)
+            await BroadcastAsync(a, Event, new DungeonEventNotify
+            {
+                DungeonEntry = a.Plan.SceneEntry, EventType = (DungeonEventType)4, StageNum = a.Wave + 1, LevelNum = 1, Vars = { revives },
+            });
+    }
+
+    /// <summary>LC_DunGeon_VarDefine 140 CNumberOfResurrections: the party's count left, which the HUD shows as
+    /// "Revives Remaining: ${1}" (UI_Sys_Main_Team_ResurrectionsWidget, UIWords 56126). Without it the HUD keeps its
+    /// prefab's "10".</summary>
+    private static DungeonVar? Resurrections(Attempt a) => PartyRevives(a)
+        ? new DungeonVar { VarId = ResurrectionsVar, Vi64 = { PartyRevivesLeft(a) } } : null;
+    private const int ResurrectionsVar = 140;
 
     private async Task PlayerDiedAsync(GameSession s)
     {
@@ -996,7 +1045,7 @@ public sealed partial class DungeonService
                     if (committed && goods.Count > 0) await _character.ItemsChangedAsync(s, stats: false);
                     await s.SendGameAsync(Result, result);
                     if (success) await HideGuideWaysAsync(s, a);
-                    if (success && LeavesAfterClear(a)) ScheduleLeaveAfterClear(s, a);
+                    if (success && (LeavesAfterClear(a) || _catalog.ScriptedLeavesAfterClear(a.Plan.SceneEntry))) ScheduleLeaveAfterClear(s, a);
                     else if (success && ContinuationOf(a.Plan.SceneEntry) is long nextScene and not 0) ScheduleContinuation(s, a, nextScene);
                     if (success && a.Plan.Multi != null)
                     {

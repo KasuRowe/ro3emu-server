@@ -31,6 +31,11 @@ public sealed partial class GameLoop : IHostedService, IDisposable
 {
     public static readonly TimeSpan TickInterval = TimeSpan.FromMilliseconds(50);
 
+    /// <summary>Time one tick may spend starting due timers (inferred; server tuning). Swing impacts and cast ends are timers
+    /// that cost milliseconds each, so 2 ms ran one or two a tick and left them hundreds of milliseconds late on a busy realm.
+    /// Stays under the 15 ms tick target.</summary>
+    internal const double TimerBudgetMs = 10;
+
     private readonly BlockingCollection<(SendOrPostCallback Callback, object? State, long EnqueuedAt, WorkPermit Permit)> _queue = [];
     private readonly AutoResetEvent _workAvailable = new(false);
     private readonly ServerMetrics? _metrics;
@@ -59,6 +64,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
     private bool _disposeRequested;
     private bool _queueDisposed;
     private TimeSpan _lastTick;
+    private TimeSpan _nextStuckScan;
 
     public GameLoop(ILogger<GameLoop> log, ServerMetrics? metrics = null)
     {
@@ -73,6 +79,8 @@ public sealed partial class GameLoop : IHostedService, IDisposable
     public TimeSpan Now => _clock.Elapsed;
 
     internal Ownership.OwnerRegistry? Owners { get; set; }
+    /// <summary>Admitted work older than this is reported once as stuck, connections excepted (inferred; server tuning).</summary>
+    internal TimeSpan StuckWorkAge { get; set; } = TimeSpan.FromSeconds(30);
     // Actual executing callback capability, not an AsyncLocal inherited by detached work.
     internal WorkPermit? CurrentWork => IsOnLoop && SynchronizationContext.Current is LoopContext context ? context.Permit : null;
 
@@ -256,7 +264,11 @@ public sealed partial class GameLoop : IHostedService, IDisposable
 
     /// <summary>Reserve a connection's final unlink before its serve task can outlive ordinary admission.</summary>
     public CompletionReservation? ReserveCompletion(string name)
-        => TryAdmit(name, cleanup: true, out var permit) ? new CompletionReservation(this, permit) : null;
+    {
+        if (!TryAdmit(name, cleanup: true, out var permit)) return null;
+        permit.LongLived = true; // a connection's completion lives as long as the connection
+        return new CompletionReservation(this, permit);
+    }
 
     public Task InvokeCleanupAsync(CompletionReservation reservation, Func<Task> work)
     {
@@ -341,23 +353,31 @@ public sealed partial class GameLoop : IHostedService, IDisposable
         finally { Release(permit); }
     }
 
+    /// <summary>
+    /// Drops one reference to the permit and closes it at zero, then its parent the same way. The parents are walked in a
+    /// loop: a detached run started from another detached run chains its permit to the previous one, and such a chain can be
+    /// too deep to release recursively.
+    /// </summary>
     private void Release(WorkPermit permit)
     {
         lock (_lifecycle)
         {
-            if (!permit.IsOpen || --permit.RefCount < 0) throw new InvalidOperationException("Game loop completion released twice.");
-            if (permit.RefCount != 0) return;
-            permit.IsOpen = false;
-            _outstanding.Remove(permit.Id);
-            if (permit.Cleanup) _cleanupWork--;
-            else if (permit.OrdinarySlot) _ordinaryWork--;
-            _metrics?.RecordLoopLifecycle((int)_phase, _outstanding.Count, _rejected, _drainFailed);
-            if (permit.Parent is { } parent)
-            {
-                Release(parent);
-            }
+            for (WorkPermit? next = permit; next != null && Close(next); next = next.Parent) { }
             TryFinishDrain();
         }
+    }
+
+    /// <summary>One reference less; true when that was the last one and the permit is now closed. Holds _lifecycle.</summary>
+    private bool Close(WorkPermit permit)
+    {
+        if (!permit.IsOpen || --permit.RefCount < 0) throw new InvalidOperationException("Game loop completion released twice.");
+        if (permit.RefCount != 0) return false;
+        permit.IsOpen = false;
+        _outstanding.Remove(permit.Id);
+        if (permit.Cleanup) _cleanupWork--;
+        else if (permit.OrdinarySlot) _ordinaryWork--;
+        _metrics?.RecordLoopLifecycle((int)_phase, _outstanding.Count, _rejected, _drainFailed);
+        return true;
     }
 
     private void TryFinishDrain()
@@ -448,7 +468,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                     // Independent deadlines cannot monopolize the loop. A non-preemptible callback can still overrun;
                     // remaining due timers retain their original deadline so the lateness metric exposes the debt.
                     int timers = 0;
-                    while (Phase == GameLoopPhase.Accepting && timers < 64 && Stopwatch.GetElapsedTime(tickStart).TotalMilliseconds < 2 &&
+                    while (Phase == GameLoopPhase.Accepting && timers < 64 && Stopwatch.GetElapsedTime(tickStart).TotalMilliseconds < TimerBudgetMs &&
                            _timers.TryPeek(out var timer, out var due) && due <= now)
                     {
                         if (!TryAdmit("timer", cleanup: false, out var permit)) break;
@@ -467,6 +487,8 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                     if (Phase != GameLoopPhase.Accepting) _timers.Clear();
                     var time = new GameTime(now, now - _lastTick);
                     _lastTick = now;
+                    if (Owners?.Reservations.Pulse() == true)
+                        LogRealmPriorityStoodAside(_log, Ownership.ReservationCoordinator.StallGrace.TotalSeconds, Owners.LongHeld(TimeSpan.Zero));
                     long tickerStart = Stopwatch.GetTimestamp();
                     foreach (var ticker in Phase == GameLoopPhase.Accepting ? _tickers.ToArray() : [])
                     {
@@ -486,6 +508,8 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                         }
                         _metrics?.RecordTicker(ticker.GetType().Name, Stopwatch.GetElapsedTime(one).TotalMilliseconds);
                     }
+                    try { ReportStuckWork(now); }
+                    catch (Exception e) { LogStuckReportFailed(_log, e); }
                     long finished = Stopwatch.GetTimestamp();
                     _metrics?.RecordTick((itemTicks + finished - tickStart) * 1000.0 / Stopwatch.Frequency,
                         time.Delta.TotalMilliseconds, Stopwatch.GetElapsedTime(tickerStart, finished).TotalMilliseconds,
@@ -546,14 +570,22 @@ public sealed partial class GameLoop : IHostedService, IDisposable
     {
         object? target = state ?? callback.Target;
         if (target == null) return callback.Method.DeclaringType?.Name + "." + callback.Method.Name;
+        // An await continuation posts the state machine's MoveNext as a plain Action: name what it resumes.
+        if (target is Delegate posted)
+        {
+            if (!IsStateMachine(posted.Target?.GetType()))
+                return (posted.Method.DeclaringType?.FullName?.Split('.').Last() ?? "?") + "." + posted.Method.Name;
+            target = posted.Target!;
+        }
         var type = target.GetType();
-        if (type.IsGenericType && type.Name.StartsWith("AsyncStateMachineBox"))
-            return type.GetGenericArguments().Last().FullName?.Split('.').Last() ?? type.Name;
+        if (IsStateMachine(type)) return type.GetGenericArguments().Last().FullName?.Split('.').Last() ?? type.Name;
         foreach (var field in type.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic))
             if (field.GetValue(target) is Delegate inner && inner.Method.DeclaringType != typeof(GameLoop))
                 return (inner.Method.DeclaringType?.FullName?.Split('.').Last() ?? "?") + "." + inner.Method.Name;
         return type.FullName?.Split('.').Last() ?? type.Name;
     }
+
+    private static bool IsStateMachine(Type? type) => type is { IsGenericType: true } && type.Name.StartsWith("AsyncStateMachineBox");
 
     private void Execute((SendOrPostCallback Callback, object? State, long EnqueuedAt, WorkPermit Permit) item)
     {
@@ -601,6 +633,33 @@ public sealed partial class GameLoop : IHostedService, IDisposable
         }
     }
 
+    /// <summary>
+    /// Watchdog: admitted work older than <see cref="StuckWorkAge"/> is reported once, with the reservations held as long and
+    /// the gate each waits at. Before this, nothing named such work until the shutdown's drain report.
+    /// </summary>
+    private void ReportStuckWork(TimeSpan now)
+    {
+        if (now < _nextStuckScan) return;
+        _nextStuckScan = now + (StuckWorkAge < TimeSpan.FromSeconds(5) ? StuckWorkAge : TimeSpan.FromSeconds(5));
+        List<WorkPermit> stuck;
+        lock (_lifecycle)
+            stuck = [.. _outstanding.Values.Where(p => !p.LongLived && !p.StuckReported
+                && Stopwatch.GetElapsedTime(p.StartedAt) >= StuckWorkAge)];
+        if (stuck.Count == 0) return;
+        foreach (var permit in stuck) permit.StuckReported = true;
+        var oldest = stuck.MinBy(p => p.StartedAt)!;
+        LogStuckWork(_log, stuck.Count, StuckWorkAge.TotalSeconds, oldest.Id, oldest.Name,
+            Stopwatch.GetElapsedTime(oldest.StartedAt).TotalMilliseconds, oldest.Ownership?.Origin ?? "no scope",
+            string.Join(", ", stuck.GroupBy(p => p.Name).OrderByDescending(g => g.Count()).Take(6).Select(g => $"{g.Key} x{g.Count()}")),
+            Owners?.LongHeld(StuckWorkAge) ?? "none");
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Game loop work stuck: {Count} item(s) older than {Age:0.#} s, oldest {Id}:{Name}:{Ms:F0}ms under {Scope}; by name {Names}; reservations held as long: {Held}")]
+    private static partial void LogStuckWork(ILogger logger, int count, double age, long id, string name, double ms, string scope, string names, string held);
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Stuck game loop work report failed")]
+    private static partial void LogStuckReportFailed(ILogger logger, Exception exception);
+
     private void DisposeQueue()
     {
         if (_queueDisposed) return;
@@ -618,6 +677,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
         public readonly bool Cleanup = cleanup;
         public readonly long StartedAt = startedAt;
         public bool OrdinarySlot;
+        public bool LongLived, StuckReported;
         public WorkPermit? Parent;
         internal Ownership.OwnerContext? Ownership;
         // Only explicitly migrated owned commands bind a role presentation lease. The binding
@@ -657,4 +717,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
 
         public override SynchronizationContext CreateCopy() => this;
     }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Realm priority stood aside: nothing was released for {Grace} s while a realm request waited. Holders: {Held}")]
+    private static partial void LogRealmPriorityStoodAside(ILogger logger, double grace, string held);
 }

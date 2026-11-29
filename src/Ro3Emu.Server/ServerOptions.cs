@@ -66,6 +66,12 @@ public sealed class ServerOptions
     /// keeps it; an operator who wants the RO1 feel turns it on.</summary>
     public bool Ro1MonsterHp { get; set; }
 
+    /// <summary>A pet in the active setup plan walks beside its owner as a type-7 world unit (PetFollowerService). Off by
+    /// default: the client shows a deployed pet only in its guardian skill (LC_Scene_Sync._useInSkill, petConfigId, a local
+    /// model effect), and its only follower, PendantType.PetFollow, has no PendantConfig row while LC_PetHelper.IsFollowPet
+    /// returns false. The projection is (inferred), kept for an operator who wants the pet visible.</summary>
+    public bool PetWorldFollower { get; set; }
+
     /// <summary>Game-message JSON log (data/logs/traffic-*.jsonl): "off", "on" or a comma-separated account list.
     /// Formatting and writes run off the game loop; keep it off for load tests and production.</summary>
     public string TrafficLog { get; set; } = "off";
@@ -86,6 +92,18 @@ public sealed class ServerOptions
     /// skips the check. A walk to a position that is not a number is refused in every mode but "off".
     /// </summary>
     public string WalkCheck { get; set; } = "enforce";
+
+    /// <summary>
+    /// Travel check (SceneService.Travel): which raw 30012 and 30131 requests a client may send. "enforce" (default) refuses
+    /// the others, "log" counts them and lets them through (CheatMonitor), "off" skips the check.
+    /// </summary>
+    public string TravelCheck { get; set; } = "enforce";
+
+    /// <summary>
+    /// Debugging only: holds every game gate frame sent to a client this long before it goes out (PhonestChannel.SendDelay),
+    /// in order, so a local client plays as at that ping (a round trip of about this much). 0 (default) sends at once.
+    /// </summary>
+    public int DebugSendDelayMs { get; set; }
 
     /// <summary>Anti-cheat limits and the web panel's suspicious-activity thresholds (CheatMonitor, docs/systems/anticheat.md).</summary>
     public AntiCheatOptions AntiCheat { get; set; } = new();
@@ -197,11 +215,11 @@ public sealed class ServerOptions
     public string[] GuildBlockedWords { get; set; } = [];
 
     /// <summary>
-    /// "instant": a guild is Normal at once unless the founder ticks the create widget's responder toggle (this server's
-    /// shortcut). "responders": every guild is founded through GuildResponsePeopleLimit responders, as the original;
-    /// the toggle then only waives the founder's approval of each response.
+    /// "responders" (as the client says): a guild costs GuildCreateCostShow and is founded through GuildResponsePeopleLimit
+    /// responders within GuildResponseTimeLimit, or the founder gets the cost back by mail; the create widget's toggle only
+    /// waives the founder's approval of each response. "instant": a host's shortcut, a guild is free and Normal at once.
     /// </summary>
-    public string GuildFounding { get; set; } = "instant";
+    public string GuildFounding { get; set; } = "responders";
 
     /// <summary>
     /// Guild League registration's membership threshold. Unset: GuildSettingConfig GuildLeaguePeopleNum (40, read as the
@@ -215,6 +233,14 @@ public sealed class ServerOptions
     /// AVATAR_LOSE_CONNECTION_TIMEOUT_SECONDS; it must exceed the client's 20 s + 10 s budgets. 0 turns grace off.
     /// </summary>
     public int ReconnectGraceSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// Seconds a scene load (a map change, a line switch, entering the world) may take before the role must reconnect
+    /// (SceneService.ExpireLineLoad). The client names no deadline, so the value is (inferred). It was 30, which dropped
+    /// slower PCs on a busy realm: a live server running a fork saw 615 such timeouts in a day at 30 s and none in its
+    /// first 112 loads at 90 s. Each timeout is logged with its map and the deadline.
+    /// </summary>
+    public int SceneLoadTimeoutSeconds { get; set; } = 90;
 
     /// <summary>
     /// TEST AID, not original behaviour: Survivor Battle (match entry 2) starts with this many entrants in teams of
@@ -251,6 +277,12 @@ public sealed class ServerOptions
     /// original had no such knob.)
     /// </summary>
     public List<FieldExpRule> FieldExpRates { get; set; } = [];
+
+    /// <summary>
+    /// Kill EXP shared with the killer's party (Ro3Emu:PartyExpShare). Off by default: the killer alone gets a kill's EXP, as
+    /// on the original server. (inferred: the original had no such knob; the client's own party bonus is TeamExpBuffNum.)
+    /// </summary>
+    public PartyExpShareOptions PartyExpShare { get; set; } = new();
 
     /// <summary>
     /// (inferred) Star Cores drop for roles with the Astral Level open (ParagonService.StarCoreDrops). The client data gives
@@ -468,6 +500,17 @@ public sealed class BackupOptions
     /// <summary>Newest copies left as plain .db files, ready to restore or open; at least 1. Set it to
     /// <see cref="Keep"/> to compress nothing.</summary>
     public int Uncompressed { get; set; } = 2;
+
+    /// <summary>Disk space a backup leaves free for the live database to grow (inferred; server tuning). When a copy and this
+    /// do not fit, the oldest copies go first (never the newest two), or the backup is skipped and logged as critical.</summary>
+    public int ReserveMegabytes { get; set; } = 1024;
+
+    /// <summary>From this database size a restart makes no copy while the newest is younger than <see cref="IntervalHours"/>,
+    /// and a scheduled copy is checked once per <see cref="BigDatabaseCheckHours"/> (inferred; server tuning). 0 turns this off.</summary>
+    public int BigDatabaseMegabytes { get; set; } = 4096;
+
+    /// <summary>Hours between integrity checks of scheduled copies on a big database.</summary>
+    public int BigDatabaseCheckHours { get; set; } = 24;
 }
 
 /// <summary>
@@ -624,6 +667,19 @@ public sealed class SpawnLimitRule
     public int Npc { get; set; }
     public int Max { get; set; }
 }
+
+/// <summary>
+/// <see cref="ServerOptions.PartyExpShare"/>: with <see cref="Enabled"/>, a kill's Base EXP (after the level gap, the party
+/// bonus and FieldExpRates) is shared with the killer's party members who are alive on the same map line.
+/// </summary>
+public sealed class PartyExpShareOptions
+{
+    public bool Enabled { get; set; }
+    public PartyExpShareMode Mode { get; set; } = PartyExpShareMode.Split;
+}
+
+/// <summary>Split: the EXP is divided evenly between the killer and the members. Full: every member gets the killer's EXP.</summary>
+public enum PartyExpShareMode { Split, Full }
 
 /// <summary>One <see cref="ServerOptions.FieldExpRates"/> rule: killers of base level <see cref="MinLevel"/> to
 /// <see cref="MaxLevel"/> get <see cref="Percent"/> percent of the EXP a field monster pays (100 leaves it as it is).</summary>

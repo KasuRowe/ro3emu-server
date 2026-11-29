@@ -161,6 +161,7 @@ public sealed class RoleSystems(Maps.World world, ChatService chat, CharacterSer
         checkpoint();
         await tavern.LoginAsync(session); // 5043: a role still in a room (a relog) rejoins its chat and voice
         checkpoint();
+        mounts.UseHeldVouchers(session); // posted: runs once the login has finished
     }
 
     /// <summary>The keys the login steps write besides the role, its account and lifecycle.</summary>
@@ -180,8 +181,10 @@ public sealed class RoleSystems(Maps.World world, ChatService chat, CharacterSer
         await territory.VehicleMovedAsync(session, walk); // a driver's walk is its vehicle's
         await casual.MadogearMovedAsync(session, walk); // and a Mock Battle Madogear's
         await territory.PlatformMovedAsync(session); // a SummonPlatform activator who walks off
+        await activities.ConchMovedAsync(session);
         await gathering.PlayerMovedAsync(session);
         combat.PlayerMoved(session);
+        combat.PlayerWalked(session, walk); // Swift Warg's dash on the next walk
         await emoji.PlayerMovedAsync(session);
         await dungeons.PlayerMovedAsync(session); // scripted scene regions and points
     }

@@ -71,7 +71,31 @@ public sealed partial class SkillCombatTests : IAsyncLifetime
         var session = Session(name);
         using var held = await CharacterService.Lock(session);
         session.Progress!.Skills[group] = 1;
+        // The weapon the row's _iSkillCondition asks: without it the server refuses the cast, as the client does.
+        if (AskedWeapon(group) is { } weapon && !session.Items.Any(i => i.Grid is 1 or 2 && i.Entry == weapon))
+            session.Items.Add(new Ro3Emu.Server.Accounts.InvItem { Guid = 990100 + group, Entry = weapon, Stack = 1, Grid = 1 });
     });
+
+    /// <summary>An item of the first weapon subtype (LC_ConditionList [2001, subtype]) the group's first row asks, if any.</summary>
+    private int? AskedWeapon(int group)
+    {
+        var data = _app.Services.GetRequiredService<Ro3Emu.Server.Data.GameData>();
+        if (Ro3Emu.Server.Data.Config.SkillConfig.Get(data, group * 100 + 1) is not { SkillCondition: not 0 } row
+            || Ro3Emu.Server.Data.Config.LCConditionList.Get(data, row.SkillCondition) is not { } node) return null;
+        long? subType = FirstEquipLeaf(node);
+        return subType == null ? null : (int)data.Table("ItemConfig").Values.Select(r => new Ro3Emu.Server.Data.Config.ItemConfig(r))
+            .First(item => item.SubType == subType && item.EquipPart > 0).Id;
+    }
+
+    private static long? FirstEquipLeaf(Ro3Emu.Server.Data.Config.LCConditionList node)
+    {
+        if (node.Type == 3) return node.Data is [2001, var subType, ..] ? subType : null;
+        if (node.SubConditionList is not { ValueKind: System.Text.Json.JsonValueKind.Array } subs) return null;
+        foreach (var sub in subs.EnumerateArray())
+            if (FirstEquipLeaf(new Ro3Emu.Server.Data.Config.LCConditionList(sub)) is { } found) return found;
+        return null;
+    }
+
     private Task<MonsterUnit> Target(string name, bool stationary = false, int npcId = 5000001) => Loop.InvokeAsync(async () =>
     {
         var s = Session(name);
@@ -282,6 +306,21 @@ public sealed partial class SkillCombatTests : IAsyncLifetime
     }
 
     [ClientDataFact]
+    public async Task GroundUnitDamageCountsForItsCasterInTheStatistics()
+    {
+        await using var alice = await InWorld("Alice");
+        await Gm("alice", "!job 2100"); await Teach("alice", 12010);
+        var target = await Target("alice", stationary: true);
+        await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1201001, TargetPos = target.Pos.Clone() });
+        Assert.Equal(0, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+        long caster = (long)alice.Self!.Uuid;
+        var tick = await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, x => x.SrcID != caster && x.Dsts.Any(d => d.DstID == target.Uid));
+        var report = await Next(alice, CombatService.DamageStatistics, DamageStatisticsNotify.Parser, n => n.Damages.Any(d => d.DamageTargetId == target.Uid));
+        Assert.Equal(caster, Assert.Single(report.Damages).DamageSourceId);
+        Assert.Equal(tick.SkillId, report.Damages[0].SkillId);
+    }
+
+    [ClientDataFact]
     public async Task HealSelectsAllyAndInsufficientSpDoesNotStartCooldown()
     {
         await using var alice = await InWorld("Alice"); await using var bob = await InWorld("Bob");
@@ -291,8 +330,9 @@ public sealed partial class SkillCombatTests : IAsyncLifetime
         var accepted = await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser);
         Assert.Equal(0, accepted.Result);
         var hit = await Next(alice, CombatService.SkillHit, SkillHitInfo.Parser, x => x.SessionId == accepted.SessionId);
-        Assert.Equal((long)bob.Self.Uuid, Assert.Single(hit.Dsts).DstID); Assert.Equal(DamageType.Heal, hit.Dsts[0].DamageType);
+        Assert.Equal(DamageType.Heal, Assert.Single(hit.Dsts, d => d.DstID == (long)bob.Self.Uuid).DamageType); // "for you and the designated ST ally"
         await Task.Delay(600);
+        Session("alice").NoRegenUntilMs = long.MaxValue; // a recovery tick would pay for the refused cast
         await Loop.InvokeAsync(() => Character.SetHpSpAsync(Session("alice"), null, 0));
         await alice.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = 1400101 });
         Assert.Equal(ErrorCodes.SkillCostShort, (await Next(alice, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
@@ -311,6 +351,7 @@ public sealed partial class SkillCombatTests : IAsyncLifetime
         var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await Loop.InvokeAsync(async () =>
         {
+            player.NoRegenUntilMs = long.MaxValue; // a recovery tick would lift this 1 HP out of one lethal hit
             await Character.SetHpSpAsync(player, 1, null);
             combat.TakenAsync.Add(async (_, target, _) =>
             {
@@ -448,6 +489,7 @@ public sealed partial class SkillCombatTests : IAsyncLifetime
             await _app.Services.GetRequiredService<SceneService>().TeleportInMapAsync(b,
                 new MapPoint(a.Position.X, a.Position.Y, a.Position.Z, b.Face));
             await _app.Services.GetRequiredService<BuffService>().AddAsync(b, 2052101, 60000, b.Role.Id);
+            b.NoRegenUntilMs = long.MaxValue; // the exact HP below must not meet a recovery tick
             await Character.SetHpSpAsync(b, 1, null);
             await Character.SetHpSpAsync(a, null, long.MaxValue);
             a.SkillCds.Clear(); a.SkillModeCds.Clear();
@@ -625,6 +667,7 @@ public sealed partial class SkillCombatTests : IAsyncLifetime
         // and UnitConfig[31007]._iCollisionType is None, so the client's target radius is 0.
         await using var alice = await InWorld("Alice");
         await Gm("alice", "!job 3100");
+        await HoldInMainHand("alice", Bow);
         var target = await Target("alice", stationary: true, npcId: 5000007);
         var aoi = await Next(alice, GameAoiSink.SyncAoiView, AoIViewChangeData.Parser,
             view => view.Bases.Any(b => b.Uuid == (ulong)target.Uid));

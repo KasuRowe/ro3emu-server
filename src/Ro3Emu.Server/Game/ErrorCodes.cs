@@ -10,6 +10,7 @@ public static class ErrorCodes
 {
     // ErrorCodeConfig -> Localization_en, territory wars and the 84031 auction contract.
     public const int TerritoryGuild = 6001; // Guild doesn't exist.
+    public const int PlayerLevelLow = 156;     // "Player level too low"
     public const int DataNotFound = 23; // ErrorCodeConfig: Data not found in database.
     public const int TerritoryCampGuild = 6008;
     public const int TerritoryCampCooldown = 6009;
@@ -31,9 +32,11 @@ public static class ErrorCodes
     public const int TerritoryGuildMembers = 6129;
     public const int TerritoryMaxBidLow = 6130;
     public const int Unknown = 24;              // "Unknown error"
+    public const int NoRecommendedFriends = 31; // _iShow 1: LC_PbHelper.PopErrorCodeTip shows no tip for it
     public const int FeatureUnavailable = 28;   // unavailable feature
     public const int ActionInBattle = 47;      // NW_ProtobufDefine.ERR_PlayerActionNotAllowedInBattle
     public const int Parameter = 82;            // "Client Parameter error"
+    public const int TooManyRequests = 1108;    // "Too many requests. Please try again later."
 
     // Activities: ErrorCodeConfig + Localization_en. Selection for each RPC is inferred from these texts.
     public const int ActivityClosed = 3902;      // "Event Not Available"
@@ -98,6 +101,7 @@ public static class ErrorCodes
     public const int RiftPartyTooSmall = 6755;    // "The party does not meet the required number of players."
     public const int RiftNoParty = 6757;          // "You must be in a party to enter this mode." (ERR_EnterOnepieceNoTeam)
     public const int RiftMemberLocked = 6758;     // "A party Member does not meet the Hidden Vault Unlock Requirement"
+    public const int TreasurePointNotOnMap = 6502; // "Treasure-digging location is not on the map"
     public const int RiftMemberInVault = 6759;    // "A party Member is already in the Hidden Treasure Dungeon..."
 
     // Quests (texts carry the quest name as ${1})
@@ -118,6 +122,7 @@ public static class ErrorCodes
     public const int ItemLocked = 3357;         // "Contains locked items."
     public const int Cooldown = 161;            // "On cooldown. Please try again later."
     public const int UseWhileDead = 181;        // "Items cannot be used while the player is dead"
+    public const int ItemCannotBeUsed = 179;    // "Item cannot be used"
     public const int ItemUseForbidden = 180;    // "Item use is prohibited"
     public const int ItemUseAreaForbidden = 178; // "Items cannot be used in this area"
     public const int CurrencyShort = 192;       // "Insufficient Currency. Unable to purchase."
@@ -153,6 +158,7 @@ public static class ErrorCodes
     public const int ReviveInvitationExpired = 563; // "The Revive invitation you sent has expired."
     public const int SkillReviveNotAllowed = 566; // "Skill-based Revive is not allowed in this area."
     public const int ItemReviveNotAllowed = 567; // "Item-based Revive is not allowed in this area."
+    public const int PartyRevivesUsedUp = 570;   // "Not enough party Revive attempts remaining"
     public const int ReviveHelpCooldown = 571;  // "Revive requests are on cooldown."
     public const int ReviveNotAwaited = 572;    // "This player is not awaiting Revive"
 
@@ -359,6 +365,7 @@ public static class ErrorCodes
     // Mount, totem and Build results from ErrorCodeConfig / Localization_en (request mapping inferred).
     public const int MountNotOwned = 2033, MountStateInvalid = 2035, MountAlreadyOwned = 2036;
     public const int MountExpired = 2037, MountArea = 2038, MountJob = 2039, MountConfig = 2040, MountCombat = 2042;
+    public const int MountFlying = 2045;          // "Cannot mount or dismount while Flying"
     public const int TotemInvalid = 2401, TotemSlotEmpty = 2402, TotemMismatch = 2404, TotemAttribute = 2405;
     public const int TotemSkillExists = 2406, TotemCombine = 2409, TotemJob = 2410, TotemPlan = 2412;
     public const int GenreInvalid = 5004, GenreChildInvalid = 5009, GenreCooldown = 5012, GenreExpired = 5023;

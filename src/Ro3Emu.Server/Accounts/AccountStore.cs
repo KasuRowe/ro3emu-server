@@ -26,6 +26,19 @@ public sealed partial class AccountStore : IDisposable
     private readonly Lazy<DbReadPool> _readers;
     private readonly Game.GameLoop? _loop;
     private readonly ILogger<AccountStore>? _log;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _standingEconomyIssues = new();
+
+    /// <summary>Stored rows the economy decoder could not read, each logged once: operations go on without them, so this is
+    /// what tells the operator (EconomyEnvelopePlan).</summary>
+    internal int StandingEconomyIssues => _standingEconomyIssues.Count;
+
+    internal void ReportStandingEconomyIssue(EconomyIssue issue)
+    {
+        if (_standingEconomyIssues.TryAdd(issue.Key, 0) && _log != null) LogStandingEconomyIssue(_log, issue.Key, issue.Kind, issue.Detail);
+    }
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Economy decoder cannot read the stored row {Key} ({Kind}): {Detail}. Its value is left out of economy checks until it is repaired.")]
+    private static partial void LogStandingEconomyIssue(ILogger logger, string key, EconomyIssueKind kind, string detail);
     private readonly object _runtimeGate = new();
     private bool _disposed;
     private int _failNextEconomyAcknowledgementForTest;
@@ -100,7 +113,7 @@ public sealed partial class AccountStore : IDisposable
             """;
         cmd.ExecuteNonQuery();
         _writer = new(() => new DbWriter(_connectionString, AccessMetrics, _metrics, _log)
-        { RoleWritesCommitted = Snapshots.Committed, Caches = Caches });
+        { RoleWritesCommitted = Snapshots.Committed, Caches = Caches, StandingIssue = ReportStandingEconomyIssue });
         _readers = new(() => new DbReadPool(_databasePath, AccessMetrics, _metrics, _log));
         foreach (var plan in DatabaseSchema.Plans()) WriteSync<int>(plan);
     }
@@ -571,6 +584,19 @@ public sealed partial class AccountStore : IDisposable
     }
     private static Task<bool> MatchesAsync(string password, AccountCredentials existing)
         => Task.Run(() => CryptographicOperations.FixedTimeEquals(existing.Hash, AccountHash.Hash(password, existing.Salt)));
+
+    /// <summary>
+    /// The spelling each account last typed at /sdk/login. The client keeps that spelling and only asks for its GM button
+    /// when the role's account equals it, case-sensitively (Lua LC_DAL_GM [GMPanelCapability] identity check); everything
+    /// server-side keeps the stored name. In memory: after a restart the stored name is sent until the next login.
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _typedNames = new(StringComparer.OrdinalIgnoreCase);
+
+    public void RecordTypedName(string account, string typed) => _typedNames[account] = typed;
+
+    /// <summary>The account name to show the client: its typed spelling when it is the same name, else the stored one.</summary>
+    public string ClientAccount(string account) =>
+        _typedNames.TryGetValue(account, out var typed) && string.Equals(typed, account, StringComparison.OrdinalIgnoreCase) ? typed : account;
 
     /// <summary>Token returned by /sdk/login, presented as the verifySdk ticket.</summary>
     public string IssueSdkToken(string account) => IssueToken("sdk", account, 24);

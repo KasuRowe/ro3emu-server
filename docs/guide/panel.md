@@ -180,9 +180,9 @@ From an account's page a GM opens **Character actions** for each of its characte
   again.
 - **Teleport**: in the game, the server's own `!warp` moves the character now (to the given x and z, or the map's
   arrival point). Out of the game, the stored position changes and the character logs in there; the login puts it on
-  the ground or, where the point is not walkable, at the map's arrival point. A map the game client has no scene for
-  (Glast Heim and five eastern towns, listed in the export's `client-scenes.json`) is refused: the client would never
-  finish loading it.
+  the ground or, where the point is not walkable, at the map's arrival point. The map list leaves out, and the server refuses, a map the
+  game client cannot load (the export's `client-scenes.json`: no Unity scene for Glast Heim and five eastern towns, no
+  usable scene-editor module for Gonryun and the character selection scene): the client would never finish loading it.
 - **Rename**: the game's name rule (2 to 16 characters once trimmed, unique in any letter case). Only while the
   character is out of the game; the old name is free the moment it commits.
 - **Items and currencies**: while the character is in the game, through the GM grant (`!item`, `!delitem`): the bag
@@ -198,6 +198,8 @@ game, loading or waiting for a reconnect, as the HTTP character deletion is. Eve
 ## Server control
 
 **Server control** (Admins):
+
+- **Rankings** can hide characters owned by listed Moderators, GMs and Admins from public character boards and profile ranks. The setting defaults to off and takes effect when saved. Guild standings and in-game rewards use their existing rankings.
 
 - **Restart or shut down** now or in up to a day. The players in the game are told on the GM marquee at once and again
   15, 10, 5, 3, 2 and 1 minutes and 30 and 10 seconds before; then the server stops the way Ctrl+C stops it (the loop

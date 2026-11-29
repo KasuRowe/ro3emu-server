@@ -99,8 +99,8 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
         if (map == null && data.Table("MapConfig").Count > 0) return false;
         // Dungeon admission belongs to 30400 / 32801; a generic teleport must not create a public dungeon.
         if (data.Row("DungeonConfig", scene) != null && instanceId == 0) return false;
-        // (inferred) A scene the client has no Unity scene for never loads: its loading screen retries forever.
-        if (map != null && !worldData.ClientHasScene(scene)) return false;
+        // (inferred) A scene the client lacks a Unity scene or its scene-editor module for never loads.
+        if (map != null && !worldData.ClientCanEnter(scene)) return false;
         if (s.SceneRecoveryRequired || s.Handoff is { Completing: false }) return false;
         if (s.Handoff is { Completing: true } completing && completing.Destination.SceneEntry == scene)
         {
@@ -137,7 +137,7 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
             throw;
         }
         var destination = reservation?.Map ?? RuntimeMapKey.Private(scene, instanceId);
-        var handoff = new SceneHandoff(++s.SceneGeneration, destination, clock.GetUtcNow().AddSeconds(30), reservation)
+        var handoff = new SceneHandoff(++s.SceneGeneration, destination, clock.GetUtcNow().AddSeconds(LoadTimeoutSeconds), reservation)
         { AdmissionValid = transfer?.Valid };
         s.Handoff = handoff;
         bool CurrentTransfer() => s.Handoff == handoff && !s.SceneRecoveryRequired
@@ -163,6 +163,8 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
             s.Position = new Vec3 { X = arrival.X, Y = arrival.Y, Z = arrival.Z };
             s.PreviousPosition = s.Position;
             s.Face = arrival.Face;
+            s.LastWalkUtc = DateTime.UtcNow; // the walk before the switch is over (GameSession.WalkReportLag)
+            s.Walking = false;
             s.SceneLoading = true;
             if (instanceId == 0)
             {
@@ -207,9 +209,7 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
     {
         if (worldData.Map(scene) == null) return data.Table("MapConfig").Count > 0 ? "there is no such scene" : null;
         if (data.Row("DungeonConfig", scene) != null) return "it is a dungeon scene, entered only through its dungeon";
-        if (!worldData.ClientHasScene(scene))
-            return "the game client has no scene for it (its map files are not in this client), so the client would never finish loading";
-        return null;
+        return worldData.WhyClientCannotEnter(scene);
     }
 
     /// <summary>A server-chosen position for a login: the saved one when it is walkable, else the map's born point.</summary>
@@ -374,6 +374,7 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
         // (inferred from the codes' texts).
         int code = npc == null || npc.SceneEntry != s.SceneEntry ? ErrorCodes.NpcMissing
             : s.SceneLoading ? ErrorCodes.SwitchingScenes
+            : s.Dead && req.InteractionId is InteractPortal or InteractKafraTeleport ? ErrorCodes.TeleportDead
             : req.SceneConfigId != 0 && req.SceneConfigId != s.SceneEntry ? ErrorCodes.NpcParameter
             : req.Pos != null && !WorldCoreService.Finite(req.Pos) ? ErrorCodes.NpcParameter
             : !Near(s, npc) ? ErrorCodes.NpcTooFar
@@ -416,10 +417,8 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
             && ids.EnumerateArray().Any(x => Data.GameData.Number(x) == id);
 
     /// <summary>
-    /// 30012: travel to a map's born point. The client sends it for its cross-scene auto path (LC_Actor_ControlMove), a failed
-    /// scene load and leaving Territory Wars (LC_TransitionBase, LC_TerritoryWarsServer: 10100), the GvG transfer node
-    /// (10110), leaving auto battle and more, so the target itself is not limited here. (inferred) A dead role gets the
-    /// client's own "Cannot teleport while dead", except to its map or the town a failed load falls back to.
+    /// 30012: travel to a map's born point, for the requests the client really sends one (SceneService.Travel.cs). (inferred)
+    /// A dead role gets the client's own "Cannot teleport while dead", except to its map or the town a failed load falls back to.
     /// </summary>
     public async Task SceneTeleportAsync(GameSession s, SceneTeleportReq req)
     {
@@ -430,18 +429,20 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
             return;
         }
         bool known = data.Row("MapConfig", req.TargetMapId) != null && worldData.Map(req.TargetMapId) != null
-            && worldData.ClientHasScene(req.TargetMapId);
+            && worldData.ClientCanEnter(req.TargetMapId);
         int result = !known ? ErrorCodes.SceneMissing : s.Dead && !RescueTarget(s, req.TargetMapId) ? ErrorCodes.TeleportDead : 0;
+        if (result == 0 && !TravelPasses(s, TravelAllowed(s, req.TargetMapId),
+            $"30012 scene {s.SceneEntry} -> {req.TargetMapId}, reason {req.TeleportReason?.EType}"))
+            result = ErrorCodes.Parameter;
         await s.SendGameAsync(SceneTeleport, new SceneTeleportRsp { Result = result });
         if (result == 0) await EnterSceneAsync(s, req.TargetMapId);
     }
 
-    /// <summary>The role's own map or the main city (PublicParamConfig.AutoBattleAutoBackMainCityID, the 10100 of LC_TransitionBase).</summary>
-    private bool RescueTarget(GameSession s, long target) => target == s.SceneEntry
-        || data.Table("PublicParamConfig").TryGetValue("AutoBattleAutoBackMainCityID", out var city) && Data.GameData.Number(city) == target;
+    /// <summary>The role's own map or the main city.</summary>
+    private bool RescueTarget(GameSession s, long target) => target == s.SceneEntry || IsMainCity(target);
 
-    /// <summary>30131: a dialog option jumping to a numbered point of a map (e.g. the palace guard). A dialog needs a living
-    /// role in a loaded scene.</summary>
+    /// <summary>30131: an authored jump to a numbered point of a map (e.g. the palace guard), AuthoredJumps. A dialog needs a
+    /// living role in a loaded scene.</summary>
     public async Task CustomJumpAsync(GameSession s, ClientCustomJumpMapReq req)
     {
         if (s.Dead || s.SceneLoading)
@@ -451,6 +452,9 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
         }
         var map = data.Row("MapConfig", req.SceneId) != null ? worldData.Map(req.SceneId) : null;
         var point = map?.Points.GetValueOrDefault(req.PointId);
+        if (point != null && !TravelPasses(s, AuthoredJumps().Contains((req.SceneId, req.PointId)),
+            $"30131 scene {s.SceneEntry} -> {req.SceneId} point {req.PointId}"))
+            point = null;
         await s.SendGameAsync(CustomJumpMap, new ClientCustomJumpMapResp { Result = point != null ? 0 : map == null ? ErrorCodes.SceneMissing : ErrorCodes.Parameter });
         if (point is { } p) await EnterSceneAsync(s, req.SceneId, p);
     }
@@ -477,6 +481,8 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
         sceneEntry != 0 && data.Table("PublicParamConfig").TryGetValue("NoviceDungeonReverseDungeonID", out var id)
         && Data.GameData.Number(id) == sceneEntry;
 
+    internal Func<GameSession, Task>? AfterTeleport { get; set; }
+
     /// <summary>
     /// Same-map teleport of the local player (MOVEMENT_CHANGE), then the watchers are told. (proven) The client applies
     /// transType 2 ForceTeleport to its controlled unit only when that unit does not move on surfaces
@@ -501,6 +507,7 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
         s.LastWalkUtc = DateTime.UtcNow;
         s.Walking = false;
         await world.MoveAsync(s, new WalkReq { Pos = pos, Face = at.Face, BStop = true, SpeedRate = 1 }, forceTeleport: true);
+        if (AfterTeleport != null) await AfterTeleport(s);
     }
 
     /// <summary>Set by TerritoryWarsService: whether a walk from a point to another crosses an air wall its dungeon has
@@ -510,4 +517,10 @@ public sealed partial class SceneService(IOptions<ServerOptions> options, World 
     /// <summary>Set by TerritoryWarsService: whether a walk crosses something the nav grid does not hold that carries it
     /// over blocked cells (a siege ladder against the city wall); such a walk is not held to the grid.</summary>
     public Func<GameSession, Vec3, Vec3, bool>? WalkBridged { get; set; }
+
+    /// <summary>
+    /// The player sits on a scripted ride: the client reports the carrier's walk as its own, up the walls of a surface scene and at
+    /// the carrier's speed, neither of which is the player's (LC_Movement_Controller_NavMesh._getAreaMask). The route is the server's.
+    /// </summary>
+    public Func<GameSession, bool>? WalkOnRide { get; set; }
 }

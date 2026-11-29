@@ -172,8 +172,26 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
             CastSpeed = A(AttributeId.CastSpeed),
             SurroundDistance = SurroundSpacing(_data, ai),
             BattleCallRange = aiRow is { } call && new Data.Config.AIConfig(call).BattleCallType == 1 ? new Data.Config.AIConfig(call).BattleCallDistance / 100f : 0,
+            DamageRadius = DamageRadiusOf(npc),
+            IsBoss = new Data.Config.NPCConfig(npc).NPCSubType is 3 or 4 or 6,
             AnswersBattleCall = aiRow is { } answer && new Data.Config.AIConfig(answer).BattleCallResponse == 1,
+            HealsOnReturn = aiRow is not { } heal || new Data.Config.AIConfig(heal).UnFightBUFF.Contains(ResetHealBuff),
         };
+    }
+
+    /// <summary>
+    /// BuffConfig 900101: T_AXadd0_etc [[2,10000,101,3]], 100 % of the recipient's attribute 101 (max HP), the only
+    /// buff of the AIConfig _iUnFightBUFF lists that restores HP. 1 420 monsters' AI lists it; 542 others' do not (AI
+    /// 20000001 of most field monsters: [900001, 901501], the reset marker and +100 % move speed). A monster back from
+    /// a lost fight is healed only when its AI lists it (inferred: the server applies the list when the fight ends).
+    /// </summary>
+    internal const long ResetHealBuff = 900101;
+
+    private float DamageRadiusOf(JsonElement npc)
+    {
+        var config = new Data.Config.NPCConfig(npc);
+        long min = _data.Table("PublicParamConfig").TryGetValue("MinCollisionCircleRadius", out var v) ? (long)(GameData.Number(v) ?? 110) : 110;
+        return Data.Config.UnitConfig.Get(_data, config.UnitId)?.DamageRadius(config, min) ?? 0;
     }
 
     private BossNormalAttacks? _bossAttacks;
@@ -251,7 +269,8 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
         var point = at ?? group.Points.Where(p => !used.Contains(p.Id)).OrderBy(_ => _random.Next()).FirstOrDefault();
         if (point == null || Template(npcId) is not { } template) return false;
         used.Add(point.Id);
-        var pos = map.Grounded(new MapPoint(point.X, point.Y, point.Z, point.Face));
+        // Some of a map's spawn points sit in a blocked cell, where the monster could neither walk nor be walked to.
+        var pos = map.Standable(map.Grounded(new MapPoint(point.X, point.Y, point.Z, point.Face)));
         var monster = new MonsterUnit
         {
             Uid = UidBase | ++_serial,
@@ -289,8 +308,12 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
         state.Deadlines.Add((_loop.Now + delay, work));
 
     /// <summary>Owned deadlines can be dropped immediately when a runtime retires.</summary>
+    // MonsterService.Tick(GameTime) stamps it once per loop tick for the dormant path of the map ticks.
+    private long _tickNowMs = NowMs;
+
     public void Tick(GameTime time)
     {
+        _tickNowMs = NowMs;
         // The capture of each state lives in RunDue: a lambda over the loop variable here allocated a closure for
         // every spawn state on every tick, due or not.
         List<SpawnState>? ready = null;
@@ -421,7 +444,7 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
     /// <summary>A guardian control that forbids walking stops a moving monster where it is.</summary>
     private void StopWhenRooted(MonsterUnit m, long now)
     {
-        if (Forbidden?.Invoke(m, ForbiddenState.Walk) != true || !m.Moving) return;
+        if (!m.Moving || Forbidden?.Invoke(m, ForbiddenState.Walk) != true) return;
         m.Advance(now);
         m.Moving = false;
         SendStop(m, now);
@@ -429,6 +452,13 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
 
     public void Tick(MonsterUnit m, MapInstance map)
     {
+        if (m.Viewers.Count == 0 && Dormant(m))
+        {
+            // Nothing below acts for it: only the roam clock runs, as it would (see the end of this method). It reads
+            // the loop tick's time: a clock read per monster was half the cost of a map nobody is on.
+            if (_tickNowMs >= m.NextRoamMs && !m.Dead && m.Hp > 0 && m.Template.RoamDistance > 0) ScheduleRoam(m, _tickNowMs);
+            return;
+        }
         if (m.RuntimeMap.Kind == RuntimeMapKind.PublicLine
             && (!_spawns.TryGetValue(m.RuntimeMap, out var state) || state.Retired)) return;
         if (m.Dead || m.Hp <= 0) return; // lethal HP is authoritative before the awaited death broadcast finishes
@@ -487,18 +517,30 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
         if (m.Returning && !m.Moving)
         {
             m.Returning = false;
-            if (m.Hp < m.Template.MaxHp && !m.KeepsDamage)
+            if (m.Hp < m.Template.MaxHp && !m.KeepsDamage && m.Template.HealsOnReturn)
             {
                 m.Hp = m.Template.MaxHp;
                 SendHealth(m);
             }
         }
         // Roam only where somebody can see it.
-        if (!m.Moving && m.Template.RoamDistance > 0 && now >= m.NextRoamMs)
-        {
-            m.NextRoamMs = now + m.Template.RoamTimeMs + _random.Next(-m.Template.RoamTimeMs / 4, m.Template.RoamTimeMs / 4);
-            if (m.Viewers.Count > 0) Roam(m, map);
-        }
+        if (!m.Moving && m.Template.RoamDistance > 0 && ScheduleRoam(m, now) && m.Viewers.Count > 0) Roam(m, map);
+    }
+
+    /// <summary>A monster no player shows that has nothing in progress: no walk, fight, march, return, timed slow or
+    /// companion. Its tick changes nothing but the roam clock, so the map skips the rest (a field map holds ~1500
+    /// monsters and keeps ticking after its players leave).</summary>
+    public bool Dormant(MonsterUnit monster) => monster.Dead || monster.Hp <= 0
+        || !monster.Moving && monster.Target == null && monster.PetTarget == null && monster.March == null
+            && !monster.Returning && monster.SlowMovementExpireMs == 0
+            && (_companionTargets.Count == 0 || !_companionTargets.ContainsKey(monster));
+
+    /// <summary>Moves the roam clock on when it is due; true when the monster may roam now.</summary>
+    private bool ScheduleRoam(MonsterUnit m, long now)
+    {
+        if (now < m.NextRoamMs) return false;
+        m.NextRoamMs = now + m.Template.RoamTimeMs + _random.Next(-m.Template.RoamTimeMs / 4, m.Template.RoamTimeMs / 4);
+        return true;
     }
 
     /// <summary>Totem Icebound Protection: apply a timed movement reduction to one attacking monster.</summary>
@@ -554,6 +596,7 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
             || Spares?.Invoke(m, target) == true || m.Template.SpeedCm == 0 && m.Template.AttackRange <= 0) return;
         bool entering = m.Target == null;
         if (entering) m.NextSwingMs = NowMs + 300;
+        if (!m.Hated.Contains(target)) m.Hated.Add(target);
         SetTarget(m, target);
         m.Returning = false;
         if (entering && !called && m.Template.BattleCallRange > 0) CallIntoBattle(m, target);
@@ -606,7 +649,7 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
     {
         var target = m.PetTarget!;
         if (target.Dead || target.Hp <= 0 || target.Owner.SceneLoading || target.WorldScene != m.WorldScene
-            || Distance(LeashX(m), LeashZ(m), target.X, target.Z) > m.Template.LeashDistance)
+            || OutOfLeash(m, target.X, target.Z))
         {
             m.PetTarget = null;
             if (m.Target == null) Disengage(m, map);
@@ -645,7 +688,7 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
             m.NextChaseMs = now + 400;
             float dx = target.X - m.X, dz = target.Z - m.Z;
             float go = Math.Min(MaxSegment, dist - m.Template.AttackRange * 0.8f);
-            if (go > 0.2f) WalkTo(m, map, m.X + dx / dist * go, m.Z + dz / dist * go, 1f);
+            if (go > 0.2f && !WalkTo(m, map, m.X + dx / dist * go, m.Z + dz / dist * go, 1f)) WalkAround(m, map, target.X, target.Z, now);
         }
     }
 
@@ -653,10 +696,12 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
     {
         var target = m.Target!;
         bool lost = target.Role == null || target.Dead || target.SceneLoading || TargetVisible?.Invoke(m, target) == false || target.WorldScene != m.WorldScene
-                    || Distance(LeashX(m), LeashZ(m), target.Position.X, target.Position.Z) > m.Template.LeashDistance;
+                    || OutOfLeash(m, target.Position.X, target.Position.Z);
         if (lost)
         {
-            Disengage(m, map);
+            // Attackers still near: it fights on, instead of resetting while it is being hit (inferred: nearest first).
+            if (NextHated(m, target) is { } next) SetTarget(m, next);
+            else Disengage(m, map);
             return;
         }
         if (m.BusyUntilMs > now)
@@ -688,9 +733,24 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
             float dx = target.Position.X - m.X, dz = target.Position.Z - m.Z;
             float len = MathF.Sqrt(dx * dx + dz * dz);
             float go = Math.Min(MaxSegment, len - m.Template.AttackRange * ApproachShare);
-            if (go > MinChaseStep) WalkTo(m, map, m.X + dx / len * go, m.Z + dz / len * go, 1f);
+            // An obstacle on the straight line is walked around, as FightPet does (#398).
+            if (go > MinChaseStep && !WalkTo(m, map, m.X + dx / len * go, m.Z + dz / len * go, 1f))
+                WalkAround(m, map, target.Position.X, target.Position.Z, now);
         }
     }
+
+    /// <summary>The swing reach a target in range is given (Fight's and FightPet's in-reach test).</summary>
+    private const float ReachSlack = 0.5f;
+
+    /// <summary>
+    /// The fight is lost at this point: a target the monster could not hit without leaving its leash circle
+    /// (AIConfig _iUnFightType 1, _iUnFightParam cm, equal to _iChaseDistance in 50 of the 67 rows that have it).
+    /// (inferred) The circle bounds where the monster may chase, not where its attacker stands: a player who hits it
+    /// from range beyond the circle is still fought, from its edge, while the monster reaches him. One that cannot walk
+    /// reaches only from where it stands.
+    /// </summary>
+    private static bool OutOfLeash(MonsterUnit m, float x, float z) =>
+        Distance(LeashX(m), LeashZ(m), x, z) > m.Template.LeashDistance + (m.Template.SpeedCm > 0 ? m.Template.AttackRange + ReachSlack : 0);
 
     /// <summary>In reach of its player: stand and swing when the swing interval allows.</summary>
     private void Swing(MonsterUnit m, GameSession target, long now)
@@ -708,8 +768,31 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
         }
     }
 
+    private GameSession? NextHated(MonsterUnit m, GameSession lost)
+    {
+        m.Hated.Remove(lost);
+        m.Hated.RemoveAll(p => p.Role == null || p.Dead || p.SceneLoading || p.WorldScene != m.WorldScene || TargetVisible?.Invoke(m, p) == false
+            || OutOfLeash(m, p.Position.X, p.Position.Z));
+        return m.Hated.Count == 0 ? null : m.Hated.MinBy(p => Distance(m.X, m.Z, p.Position.X, p.Position.Z));
+    }
+
+    /// <summary>A straight walk failed: the first leg of a route around the obstacle, at most once in <see cref="PathBackoffMs"/>, as the search runs inside the monster tick.</summary>
+    private bool WalkAround(MonsterUnit m, MapInstance map, float x, float z, long now)
+    {
+        if (now < m.NextPathMs || _worldData.Map(m.SceneEntry)?.Nav is not { } nav) return false;
+        m.NextPathMs = now + PathBackoffMs;
+        var route = nav.FindPath(m.X, m.Y, m.Z, x, z, MaxSegment);
+        if (route == null) return false;
+        foreach (var (toX, _, toZ) in route)
+            if (Distance(m.X, m.Z, toX, toZ) > 0.2f) return WalkTo(m, map, toX, toZ, 1f);
+        return false;
+    }
+
+    private const int PathBackoffMs = 1000;
+
     private void Disengage(MonsterUnit m, MapInstance map)
     {
+        m.Hated.Clear();
         EndBossSkills(m, interrupt: true);
         SetTarget(m, null);
         m.PetTarget = null;
@@ -735,7 +818,7 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
     /// <summary>One straight Walk segment when the nav grid allows it; false when none started.</summary>
     private bool WalkTo(MonsterUnit m, MapInstance map, float x, float z, float speedFactor)
     {
-        if (Forbidden?.Invoke(m, ForbiddenState.Walk) == true) return false;
+        if (m.Dead || Forbidden?.Invoke(m, ForbiddenState.Walk) == true) return false;
         var nav = _worldData.Map(m.SceneEntry)?.Nav;
         float? y = nav?.WalkHeight(x, z, m.Y) ?? m.Y;
         if (y == null || nav != null && !nav.CanWalk(m.X, m.Y, m.Z, x, z)) return false;
@@ -789,8 +872,17 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
     public async Task KillAsync(MonsterUnit m)
     {
         if (m.Dead) return;
+        // A corpse must not slide on: stop it where it is, and tell the viewers before they see it die.
+        if (m.Moving)
+        {
+            long stoppedAt = NowMs;
+            m.Advance(stoppedAt);
+            m.Moving = false;
+            await _world.MoveUnitAsync(m, new MovementChangeNtf { Uid = m.Uid, MovementInfo = m.CurrentMovement(stoppedAt) });
+        }
         m.Dead = true;
         m.Moving = false;
+        m.Hated.Clear();
         EndBossSkills(m, interrupt: true);
         SetTarget(m, null);
         m.PetTarget = null;

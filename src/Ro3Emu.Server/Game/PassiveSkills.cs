@@ -18,6 +18,7 @@ namespace Ro3Emu.Server.Game;
 /// </summary>
 public sealed class PassiveSkills : IGameTicker
 {
+    private const int HolySpiritSurgeGroup = 14312;
     private const int DoubleHolyLight = 14311, Judex = 14309, EnchantBlade = 11313, EnergyCoat = 12003,
         EmergencyTreatment = 16303, SoulDrain = 12209, PreyOnTheWeak = 15316, PrayerOfGratitude = 14306,
         WoodSpiritsBlessing = 14307, Union = 11614, SoulExpansion = 12302, PsychokineticAstralBody = 12343, ElementControl = 12306;
@@ -75,12 +76,17 @@ public sealed class PassiveSkills : IGameTicker
         scenes.AddOwnedAfterLoaded(StandingBuffsAsync);
         skills.Learned.Add(StandingBuffsAsync);
         character.JobChanged.Add(StandingBuffsAsync);
-        // A roster or member card change runs in the party's scope; each member's Union is set in a work item of its own.
+        // A roster or member card change runs in the party's scope; each member's Union is set in a work item of its own,
+        // under that member's role only: it reads the roster and changes only the member's own buff. As a realm-wide
+        // timer it fired for every member of every party on each card change and held the whole realm each time
+        // (LoadTest S8: 366 runs waited 87 s in 4 minutes; a live realm saw 192 s). A member without the passive or its
+        // buff has nothing to update.
         teams.RosterChanged.Add(roles =>
         {
             foreach (long role in roles)
-                if (_sessions.All().FirstOrDefault(p => p.Role?.Id == role) is { } member)
-                    loop.PostLegacy(() => UnionAsync(member), "union stacks");
+                if (_sessions.All().FirstOrDefault(p => p.Role?.Id == role) is { } member
+                    && (Learned(member, Union) != null || member.Buffs.Any(b => b.ConfigId == UnionBuff)))
+                    loop.PostOwned(member, () => UnionAsync(member), "union stacks");
             return Task.CompletedTask;
         });
     }
@@ -110,7 +116,8 @@ public sealed class PassiveSkills : IGameTicker
         // calculated independently.)" _kLogicData [chance, row, chance, row] in basis points.
         if (cast.SkillId == Judex && Learned(s, DoubleHolyLight) is { Own: { LogicData: [var magicChance, var magic, var physicalChance, var physical, ..] } })
             foreach (var (chance, id) in new[] { (magicChance, magic), (physicalChance, physical) })
-                if (target.Hp > 0 && Roll(10000) < chance && SkillConfig.Get(_data, id) is { } row)
+                // Holy Spirit Surge: "During this time, the Chance to trigger [Duple Light] becomes ${3}%".
+                if (target.Hp > 0 && (s.Buffs.Any(b => b.ConfigId / 100 == HolySpiritSurgeGroup && b.ExpireMs > MonsterService.NowMs) || Roll(10000) < chance) && SkillConfig.Get(_data, id) is { } row)
                     await _combat.CastExtraAsync(s, row.Row, [target]);
         // Enchant Blade: "After dealing damage, increases your DEF by ${2}% for @{1} seconds." _kLogicData [the DEF buff,
         // whose _iTime is those seconds].

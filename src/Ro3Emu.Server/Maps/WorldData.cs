@@ -75,6 +75,8 @@ public sealed class MapWorld
     public MapPoint? Revive { get; init; }
     public IReadOnlyList<WorldNpc> Npcs { get; init; } = [];
     public IReadOnlyDictionary<long, MapPoint> Points { get; init; } = new Dictionary<long, MapPoint>();
+    /// <summary>Editor point IDs explicitly marked isOnGround=false. Missing flags default to ground placement.</summary>
+    internal HashSet<long> OffGroundPoints { get; init; } = [];
     public NavGrid? Nav { get; init; }
     public IReadOnlyList<SpawnGroup> SpawnGroups { get; init; } = [];
     public IReadOnlyList<GatheringSpawnPoint> GatheringPoints { get; init; } = [];
@@ -85,6 +87,9 @@ public sealed class MapWorld
     public IReadOnlyList<long> GuideRoutes { get; init; } = [];
     /// <summary>The points of each guide route, id -> (x, y, z) list (a scripted ride walks one).</summary>
     public IReadOnlyDictionary<long, IReadOnlyList<(float X, float Y, float Z)>> GuidePaths { get; init; } =
+        new Dictionary<long, IReadOnlyList<(float X, float Y, float Z)>>();
+    /// <summary>The points of each patrol of kPatrolList, id -> (x, y, z) list (what a scripted scene's unit flies).</summary>
+    public IReadOnlyDictionary<long, IReadOnlyList<(float X, float Y, float Z)>> PatrolPaths { get; init; } =
         new Dictionary<long, IReadOnlyList<(float X, float Y, float Z)>>();
 
     /// <summary>Dungeon m_kGroups joined to m_kMonsterSpawnPoints; templates/timing belong to PetFloorConfig.</summary>
@@ -101,6 +106,12 @@ public sealed class MapWorld
     /// <summary>The point with y moved onto the walkable layer nearest to it (the client takes y as sent).</summary>
     public MapPoint Grounded(MapPoint p) =>
         Nav?.WalkHeight(p.X, p.Z, p.Y) is { } h ? p with { Y = h } : p;
+
+    /// <summary>Raise a ground-marked NPC sunk below its nearest walkable layer; preserve authored offsets above it.</summary>
+    internal float RaisedGroundNpcHeight(long pointId, float x, float y, float z) =>
+        !OffGroundPoints.Contains(pointId) && Nav?.WalkHeight(x, z, y) is { } floor && floor - y > SunkTolerance ? floor : y;
+
+    private const float SunkTolerance = 0.3f;
 
     public bool IsWalkable(float x, float y, float z) => Nav?.IsWalkable(x, y, z) ?? true;
 
@@ -133,6 +144,46 @@ public sealed class MapWorld
         return p;
     }
 
+    private IReadOnlyList<MapPoint>? _walkableSpots;
+    private volatile IReadOnlyList<MapPoint>? _randomSpots;
+    private Task<IReadOnlyList<MapPoint>>? _warming;
+    private readonly object _warmSync = new();
+
+    /// <summary>
+    /// The spots a Fly Wing picks from (inferred): the map's authored points and monster spawn points on walkable ground
+    /// that can be walked to from where players arrive (born, revive, Kafra and portal arrivals). Field maps carry
+    /// points on walkable strips cut off from the play area, such as Payon Forest's (10220) northern edge at z 398-399;
+    /// landing there strands the player. Without a nav grid, or with no arrival on walkable ground, every spot counts.
+    /// The reachability flood fill takes up to about 400 ms on a field map, so it runs off the game loop, once, for the
+    /// first wing used on the map (<see cref="WarmRandomSpots"/>); until it finishes every walkable spot counts.
+    /// </summary>
+    public IReadOnlyList<MapPoint> RandomSpots => _randomSpots ?? WalkableSpots;
+
+    /// <summary>The map's authored and spawn points grounded on walkable ground, before the reachability filter.</summary>
+    private IReadOnlyList<MapPoint> WalkableSpots => _walkableSpots ??=
+        [.. Points.Values.Concat(SpawnGroups.SelectMany(g => g.Points).Select(p => new MapPoint(p.X, p.Y, p.Z, p.Face)))
+            .Select(Grounded).Where(p => IsWalkable(p.X, p.Y, p.Z))];
+
+    /// <summary>
+    /// Starts the reachability filter of <see cref="RandomSpots"/> on the thread pool, once. The finished list replaces
+    /// the walkable fallback with one reference assignment, so a reader never sees a half-built list.
+    /// </summary>
+    public Task<IReadOnlyList<MapPoint>> WarmRandomSpots()
+    {
+        lock (_warmSync)
+            return _warming ??= Task.Run(() => (IReadOnlyList<MapPoint>)(_randomSpots = FindRandomSpots()));
+    }
+
+    private IReadOnlyList<MapPoint> FindRandomSpots()
+    {
+        var spots = WalkableSpots;
+        if (Nav is not { } nav) return spots;
+        var arrivals = new[] { Born, Revive }.OfType<MapPoint>()
+            .Concat(Npcs.Where(n => n.Kind is WorldNpcKind.Kafra or WorldNpcKind.Portal).Select(n => n.Arrival))
+            .Select(Grounded);
+        var reach = nav.Reachable(arrivals.Select(p => (p.X, p.Y, p.Z)));
+        return reach.IsEmpty ? spots : [.. spots.Where(p => reach.Contains(p.X, p.Y, p.Z))];
+    }
 }
 
 /// <summary>
@@ -163,6 +214,17 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
         {
             if (!_maps.TryGetValue(sceneEntry, out var map)) _maps[sceneEntry] = map = Load(sceneEntry);
             return map;
+        }
+    }
+
+    /// <summary>The spots a Fly Wing picks from on this map; the search ran or runs once, and a failed one leaves every walkable spot.</summary>
+    public async Task<IReadOnlyList<MapPoint>> RandomSpotsAsync(MapWorld map, long sceneEntry)
+    {
+        try { return await map.WarmRandomSpots(); }
+        catch (Exception e)
+        {
+            FlyWingSpotsFailed(log, sceneEntry, e);
+            return map.RandomSpots;
         }
     }
 
@@ -212,49 +274,76 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
         }
     }
 
-    private HashSet<string>? _clientMissingScenes;
+    /// <summary>The export's client-scenes.json: its Unity scenes and scene-editor modules the client lacks.</summary>
+    private sealed record ClientGaps(HashSet<string> Scenes, HashSet<string> Modules);
+
+    private ClientGaps? _clientGaps;
+
+    /// <summary>Whether the game client can finish loading this scene (<see cref="WhyClientCannotEnter"/>).</summary>
+    public bool ClientCanEnter(long sceneEntry) => WhyClientCannotEnter(sceneEntry) == null;
 
     /// <summary>
-    /// Whether the game client can show this scene: the export's client-scenes.json lists the MapResource scenes
-    /// (_kResource) the client has no Unity scene for (Ro3Emu.DataExport.ClientScenes; Glast Heim and five eastern towns
-    /// in the October 2026 client). A client sent there retries "Failed to load the area" forever. Without the list (data
-    /// exported before it) every scene counts as shown, as before.
+    /// Why the game client cannot finish loading this scene, or null when it can. The export's client-scenes.json
+    /// (Ro3Emu.DataExport.ClientScenes) lists the MapResource scenes (_kResource) the client has no Unity scene for
+    /// (Glast Heim and five eastern towns in the October 2026 client: "Failed to load the area" forever, the screen creeping
+    /// to 80%) and the scene-editor modules (_kResSceneEditorName) its Lua loader refuses (Gonryun: stuck at 85%). Data
+    /// exported before a list has nothing to refuse by it; <see cref="LoadClientGaps"/> warns.
     /// </summary>
-    public bool ClientHasScene(long sceneEntry)
+    public string? WhyClientCannotEnter(long sceneEntry)
     {
-        var missing = ClientMissingScenes();
-        if (missing.Count == 0) return true;
-        long resource = MapConfig.Get(data, sceneEntry)?.MapResourceId ?? DungeonConfig.Get(data, sceneEntry)?.MapResourceId ?? 0;
-        return MapResource.Get(data, resource)?.Resource is not { Length: > 0 } name || !missing.Contains(name);
+        var gaps = LoadClientGaps();
+        var map = MapConfig.Get(data, sceneEntry);
+        var dungeon = map == null ? DungeonConfig.Get(data, sceneEntry) : null;
+        long resource = map?.MapResourceId ?? dungeon?.MapResourceId ?? 0;
+        if (MapResource.Get(data, resource)?.Resource is { Length: > 0 } scene && gaps.Scenes.Contains(scene))
+            return "the game client has no scene for it (its map files are not in this client), so the client would never finish loading";
+        string module = map?.ResSceneEditorName ?? dungeon?.ResSceneEditorName ?? "";
+        return gaps.Modules.Contains(module)
+            ? $"the game client cannot load its map script {module}, so the client would never finish loading"
+            : null;
     }
 
-    /// <summary>Tests on the real data: the list an export would have written.</summary>
-    internal void UseClientSceneListForTest(IEnumerable<string> missing)
+    /// <summary>Tests on the real data: the lists an export would have written.</summary>
+    internal void UseClientSceneListForTest(IEnumerable<string> missing, IEnumerable<string>? modules = null)
     {
-        lock (_sync) _clientMissingScenes = new HashSet<string>(missing, StringComparer.OrdinalIgnoreCase);
+        lock (_sync)
+            _clientGaps = new(new(missing, StringComparer.OrdinalIgnoreCase), new(modules ?? [], StringComparer.OrdinalIgnoreCase));
     }
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "No {File} in the game data: a warp to a map the game client cannot show is not refused; export the game data again")]
-    private static partial void LogNoClientSceneList(ILogger logger, string file);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "{File} in the game data has no {List}: a warp to a map the game client cannot show is not refused; export the game data again")]
+    private static partial void LogNoClientSceneList(ILogger logger, string file, string list);
 
-    private HashSet<string> ClientMissingScenes()
+    private ClientGaps LoadClientGaps()
     {
         lock (_sync)
         {
-            if (_clientMissingScenes != null) return _clientMissingScenes;
-            _clientMissingScenes = new(StringComparer.OrdinalIgnoreCase);
+            if (_clientGaps != null) return _clientGaps;
+            _clientGaps = new(new(StringComparer.OrdinalIgnoreCase), new(StringComparer.OrdinalIgnoreCase));
             if (DataFiles.Find(options.Value.GameDataDir ?? options.Value.DataDir, ClientSceneList) is not { } path)
             {
-                LogNoClientSceneList(log, ClientSceneList);
-                return _clientMissingScenes;
+                LogNoClientSceneList(log, ClientSceneList, "lists");
+                return _clientGaps;
             }
             using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
-            if (doc.RootElement.TryGetProperty("Missing", out var list) && list.ValueKind == JsonValueKind.Array)
-                foreach (var name in list.EnumerateArray().Where(n => n.ValueKind == JsonValueKind.String))
-                    _clientMissingScenes.Add(name.GetString()!);
-            return _clientMissingScenes;
+            ReadClientGapList(doc.RootElement, "Missing", _clientGaps.Scenes);
+            ReadClientGapList(doc.RootElement, "UnloadableModules", _clientGaps.Modules);
+            return _clientGaps;
         }
     }
+
+    private void ReadClientGapList(JsonElement root, string key, HashSet<string> into)
+    {
+        if (!root.TryGetProperty(key, out var list) || list.ValueKind != JsonValueKind.Array)
+        {
+            LogNoClientSceneList(log, ClientSceneList, key);
+            return;
+        }
+        foreach (var name in list.EnumerateArray().Where(n => n.ValueKind == JsonValueKind.String))
+            into.Add(name.GetString()!);
+    }
+
+    [LoggerMessage(Level = LogLevel.Error, Message = "Fly Wing spots of map {Scene} failed; every walkable spot stays in use")]
+    private static partial void FlyWingSpotsFailed(ILogger logger, long scene, Exception? error);
 
     private MapWorld? Load(long sceneEntry)
     {
@@ -289,7 +378,12 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
         var points = new Dictionary<long, MapPoint>();
         if (se.TryGetProperty("m_kAllPoints", out var all) && all.ValueKind == JsonValueKind.Object)
             foreach (var p in all.EnumerateObject())
-                if (long.TryParse(p.Name, out var id) && Point(p.Value, "direction") is { } point) points[id] = point;
+            {
+                if (!long.TryParse(p.Name, out var id)) continue;
+                if (Point(p.Value, "direction") is { } point) points[id] = point;
+                if (p.Value.TryGetProperty("isOnGround", out var flag) && flag.ValueKind == JsonValueKind.False)
+                    map.OffGroundPoints.Add(id);
+            }
 
         var npcs = new List<WorldNpc>();
         if (se.TryGetProperty("kNpcList", out var list2) && list2.ValueKind == JsonValueKind.Object)
@@ -315,6 +409,11 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
                 // ends at it. Ground Kafras on the nav mesh. Portals keep their editor y: the client keys teleport triggers
                 // by floor(y*10) (LC_InteractManager.lua:612-644).
                 if (kind == WorldNpcKind.Kafra && map.Nav?.WalkHeight(x, z, y) is { } ground) y = ground;
+                // #bug-reports "Payon - NPC in the ground": an ordinary NPC the editor marks isOnGround can sit below the
+                // only walkable layer (Payon's Monster Ecology Research Scholar 100181: y 14.70 on ground 21.69), drawn
+                // inside the hill and out of its 3D talk range. Raise a sunk one onto that floor; NPCs above it stay.
+                else if (kind == WorldNpcKind.Npc)
+                    y = map.RaisedGroundNpcHeight(GameData.Int(e, "Id"), x, y, z);
                 npcs.Add(new WorldNpc(NpcUidBase | sceneEntry << 16 | (long)npcs.Count, sceneEntry, kind, npcId,
                     data.TextOf(npcRow, "_kName"), (int)GameData.Int(npcRow, "_iCamp"), x, y, z, face, e));
             }
@@ -334,9 +433,10 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
             sceneEntry, data.MapName(sceneEntry), npcs.Count, spawnGroups.Count, born, map.Nav?.Width, map.Nav?.Height);
         return new MapWorld
         {
-            SceneEntry = sceneEntry, Born = born, Revive = revive, Npcs = npcs, Points = points, Nav = map.Nav, SpawnGroups = spawnGroups,
+            SceneEntry = sceneEntry, Born = born, Revive = revive, Npcs = npcs, Points = points, OffGroundPoints = map.OffGroundPoints,
+            Nav = map.Nav, SpawnGroups = spawnGroups,
             GatheringPoints = LoadGatheringPoints(se, sceneEntry), DungeonGroups = LoadDungeonGroups(se), Regions = LoadRegions(se),
-            GuideRoutes = SceneEditorGuides.RouteIds(se), GuidePaths = SceneEditorGuides.Paths(se),
+            GuideRoutes = SceneEditorGuides.RouteIds(se), GuidePaths = SceneEditorGuides.Paths(se), PatrolPaths = SceneEditorGuides.Patrols(se),
             AirWalls = SceneEditorAirWalls.Read(se)
         };
     }

@@ -190,6 +190,7 @@ public static partial class ServerHost
         builder.Services.AddHostedService(sp => sp.GetRequiredService<ReceiptRetention>());
         builder.Services.AddSingleton<Game.Persistence.PositionPersistence>();
         builder.Services.AddSingleton<Game.Persistence.SettingsPersistence>();
+        builder.Services.AddSingleton<Game.Persistence.WildAfkPersistence>();
         builder.Services.AddSingleton<RoleSystems>();
         builder.Services.AddSingleton<RoleSessionService>();
         // Message modules in this order: it is the order of their interceptors (World before Economy before Character).
@@ -326,6 +327,9 @@ public static partial class ServerHost
         app.Services.GetRequiredService<GuildService>().ItemDataOf = escort.GuildItems;
         var territoryCombat = app.Services.GetRequiredService<CombatService>();
         var league = app.Services.GetRequiredService<GuildLeagueService>(); // 30410-30412 hooks, battlefield scene/combat hooks
+        var partyTeams = app.Services.GetRequiredService<TeamService>();
+        territoryCombat.SameParty = (x, y) => x.Role is { } xr && y.Role is { } yr
+            && partyTeams.TeamOf(xr.Id).TeamId is var team and not 0 && partyTeams.TeamOf(yr.Id).TeamId == team;
         territoryCombat.PlayerHostile = (a, b) => territory.Hostile(a, b) || escort.Hostile(a, b) || territory.WorldHostile(a, b)
             || league.Hostile(a, b);
         territoryCombat.MonsterTargetAllowed = (s, m) => territory.CanHitObjective(s, m) && escort.CanHitCart(s, m) && league.CanHit(s, m);
@@ -593,6 +597,7 @@ internal sealed class GameLoopTickers(IServiceProvider services) : IHostedServic
         Add<TotemEffects>();
         Add<Game.Persistence.PositionPersistence>();
         Add<Game.Persistence.SettingsPersistence>();
+        Add<Game.Persistence.WildAfkPersistence>();
         Add<Diagnostics.SessionCensus>();
         Add<ShopService>(); // 05:00 purchase-limit rollover
         Add<ItemBoxService>(); // award boxes; 05:00 item use-time rollover

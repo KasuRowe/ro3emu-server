@@ -7,6 +7,7 @@ using Ro3Emu.Bot;
 using Ro3Emu.Server;
 using Ro3Emu.Server.Accounts;
 using Ro3Emu.Server.Game;
+using Ro3Emu.Server.Maps;
 
 namespace Ro3Emu.Tests;
 
@@ -243,6 +244,119 @@ public sealed class MountTests : IAsyncLifetime
         Assert.Equal(rolled.CfgId, Session("alice").Mounts!.Mounts[req.MountId].EtChantInfo[1].EtChantData[1]);
     }
 
+    /// <summary>
+    /// The Lord of the Starry Firmament's _kFlySwitchSkills (3112101 Take Flight / 3112201 Burrow Underground):
+    /// MountService.FlySkills grants only the direction matching the current flight state, and neither one ends the
+    /// ride the way an ordinary cast does (MountService.DismountForCastAsync, WorldCoreService.MountFlightSwitchAsync).
+    /// Each switch carries the rider with a 31112 on its _kLogicData displacement (3112121 up, 3112221 down).
+    /// </summary>
+    [ClientDataFact]
+    public async Task TakeOffAndLandingSkillsToggleFlightWithoutDismounting()
+    {
+        const int up = 3112101, down = 3112201, dragon = 60060010;
+        await using var a = await InWorld("Alice");
+        await UnlockMount(a, "alice", 1501004);
+        await a.SendGameAsync(32743, new PlayerMountsSetCfgReq { MountId = dragon });
+        await Next(a, 32743, PlayerMountsSetCfgResp.Parser);
+        await a.SendGameAsync(32745, new PlayerRiderMountReq { Tp = (eRiderType)1 });
+        Assert.Equal(0, (await Next(a, 32745, PlayerRiderMountResp.Parser)).Result);
+        var s = Session("alice");
+        Assert.Equal(dragon, MountService.Rider(s));
+        Assert.False(s.WorldState.Flying);
+        const long flyBit = 1L << 42; // eObjectStateFly (43)
+
+        // The HUD only offers the buttons from SkillWheelMount1/2 (slots 8/9); riding the dragon fills both at once.
+        var wheel = await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() =>
+            Task.FromResult(_app.Services.GetRequiredService<SkillService>().Build(s).SkillWheel.WhellSkills));
+        Assert.Equal(up, wheel[8].SkillConfigId);
+        Assert.Equal(down, wheel[9].SkillConfigId);
+
+        // Landing is refused on the ground: only Take Flight is granted while not flying.
+        await a.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = down, TargetId = s.Role!.Id });
+        Assert.Equal(ErrorCodes.SkillNotLearned, (await Next(a, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+
+        var ground = s.Position.Clone();
+        await a.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = up, TargetId = s.Role.Id });
+        Assert.Equal(0, (await Next(a, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+        var climb = await Next(a, CombatService.SkillMove, SkillStartMoveNotify.Parser); // _kLogicData[1]: 1133 ms in
+        Assert.Equal((3112121, MountFlight.Move3D, 1600), (climb.EffectId, climb.MoveType, climb.MoveTimeMs));
+        Assert.Equal(ground.Y + 20, climb.EndPos.Y, 3); // no aimed point: the row's own m_fHeight straight up
+        Assert.Equal(climb.EndPos.Y, s.Position.Y, 3);
+        Assert.True(s.WorldState.Flying);
+        Assert.Equal(dragon, MountService.Rider(s)); // the take-off did not get the rider off
+        Assert.Equal(flyBit, s.StatusBits & flyBit); // LC_UnitBase.CheckFlyMask: the client only enters flight on this bit
+        Assert.Contains(s.Buffs, b => b.ConfigId == down && b.ExpireMs > 0); // the landing skill's id as a buff, tag 3100000
+
+        // Take Flight again is refused in the air: only Burrow Underground is granted while flying.
+        await a.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = up, TargetId = s.Role.Id });
+        Assert.Equal(ErrorCodes.SkillNotLearned, (await Next(a, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+
+        await Task.Delay(5100); // both skills share _iPubCDGroup 31101 (5 s), real time: CombatService.Now is wall-clock
+        await a.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = down, TargetId = s.Role.Id, TargetPos = ground });
+        Assert.Equal(0, (await Next(a, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+        var descent = await Next(a, CombatService.SkillMove, SkillStartMoveNotify.Parser);
+        Assert.Equal((3112221, MountFlight.Move3D), (descent.EffectId, descent.MoveType));
+        Assert.Equal(ground.Y, descent.EndPos.Y, 1); // the aimed ground point
+        Assert.False(s.WorldState.Flying);
+        Assert.Equal(dragon, MountService.Rider(s));
+        Assert.Equal(0, s.StatusBits & flyBit);
+        Assert.DoesNotContain(s.Buffs, b => b.ConfigId == down);
+
+        // Getting off or swapping mounts in the air is refused (ErrorCodeConfig 2045 "Cannot mount or dismount while
+        // Flying"): a client that gets off in flight is left hovering without a mount and cannot walk.
+        await Task.Delay(5100);
+        await a.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = up, TargetId = s.Role.Id });
+        Assert.Equal(0, (await Next(a, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+        await Next(a, CombatService.SkillMove, SkillStartMoveNotify.Parser);
+        Assert.True(s.WorldState.Flying);
+        await a.SendGameAsync(32745, new PlayerRiderMountReq { Tp = (eRiderType)0 });
+        Assert.Equal(ErrorCodes.MountFlying, (await Next(a, 32745, PlayerRiderMountResp.Parser)).Result);
+        await a.SendGameAsync(32743, new PlayerMountsSetCfgReq { MountId = 0 });
+        Assert.Equal(ErrorCodes.MountFlying, (await Next(a, 32743, PlayerMountsSetCfgResp.Parser)).Result);
+        Assert.True(s.WorldState.Flying);
+        Assert.Equal(dragon, MountService.Rider(s));
+
+        // A ride the server ends by itself (the mount expires) lands the rider first, with the flight buff and status bit.
+        await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() =>
+        {
+            s.Mounts!.Mounts[dragon].OverdueTimeMs = _clock.GetUtcNow().ToUnixTimeMilliseconds() - 1;
+            return _app.Services.GetRequiredService<MountService>().ReconcileAsync(s);
+        });
+        await Next(a, WorldCoreService.FixLand, FixLandNtf.Parser);
+        Assert.False(s.WorldState.Flying);
+        Assert.Equal(0, MountService.Rider(s));
+        Assert.Equal(0, s.StatusBits & flyBit);
+        Assert.DoesNotContain(s.Buffs, b => b.ConfigId == down);
+    }
+
+    /// <summary>
+    /// The Worldscorch Feather costume (WardRobeConfig 40060010) names Take Flight 3112101 in _iSkillID, but only the
+    /// wardrobe and shop panels read that field, to preview a skill (UI_Sys_WardrobePanelCtrl._showDetailsInfo,
+    /// UI_Sys_AppearanceShopWidgetCtrl): it is the Lord of the Starry Firmament's take-off (MountsConfig 60060010
+    /// _kFlySwitchSkills; SkillConfig 3112101 _iDescription 10110300421 speaks of the dragon). The client flies only a
+    /// ridden fly mount (LC_Unit_Player.IsRideFlyMount, MountsConfig._iType), so the costume grants no flight switch.
+    /// </summary>
+    [ClientDataFact]
+    public async Task WorldscorchFeatherCostumeGrantsNoTakeFlight()
+    {
+        const int costume = 40060010, voucher = 3016401, takeFlight = 3112101; // 3016401: ItemConfig action 200
+        await using var a = await InWorld("Alice");
+        await UnlockMount(a, "alice", voucher);
+        var use = new WardRobeUseAppearanceReq();
+        use.AppearanceIds.Add(costume);
+        await a.SendGameAsync(WardrobeService.Use, use);
+        Assert.Equal(0, (await Next(a, WardrobeService.Use, WardRobeUseAppearanceRes.Parser)).Result);
+        var s = Session("alice");
+        Assert.Equal(costume, s.Wardrobe!.CurUseAppearances[4]);
+
+        var wheel = await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() =>
+            Task.FromResult(_app.Services.GetRequiredService<SkillService>().Build(s).SkillWheel.WhellSkills));
+        Assert.Equal(0, wheel.TryGetValue(8, out var mount1) ? mount1.SkillConfigId : 0);
+        Assert.Equal(0, wheel.TryGetValue(9, out var mount2) ? mount2.SkillConfigId : 0);
+        await a.SendGameAsync(CombatService.UseSkill, new CastSkillReq { SkillId = takeFlight, TargetId = s.Role!.Id });
+        Assert.Equal(ErrorCodes.SkillNotLearned, (await Next(a, CombatService.UseSkill, CastSkillRsp.Parser)).Result);
+    }
+
     [ClientDataFact]
     public async Task QuestRideDeliveryPersistsAcrossRelogAndRecycleRemovesOnlyTemporaryRide()
     {
@@ -270,6 +384,74 @@ public sealed class MountTests : IAsyncLifetime
             Assert.Equal(700, Session("alice").Speed);
             Assert.Empty(Session("alice").Mounts!.Mounts);
             await Next(a, 31049, EntityBase.Parser, p => p.NotifyType == EntityBase.Types.NotifyType.Rider && p.CurRider == 0);
+        }
+    }
+
+    /// <summary>
+    /// The first mount, as a fresh Archer plays it: the dialogue that delivers 10101250 grants the voucher (AwardConfig
+    /// 10031125, DropGroup 1216), the guide on 10101251 leads to the lit cell, closing the wardrobe sends 31183 + 32743
+    /// (UI_Sys_WardrobePanelCtrl._doSaveWardrobe) and L sends 32745 tp 1 (UI_Sys_Main_MountWidgetCtrl._onClickMount).
+    /// </summary>
+    [ClientDataFact]
+    public async Task FirstMountQuestLeavesTheMountOwnedLitAndRideable()
+    {
+        const int voucher = 1501018, mount = 60030060;
+        await using var a = await InWorld("Alice");
+        await Gm("alice", "!job 3100"); await Gm("alice", "!lvl 14");
+        await Gm("alice", "!quest accept 10101250");
+        var point = _app.Services.GetRequiredService<WorldData>().Map(10111)!.Points[1010121001];
+        await _app.Services.GetRequiredService<GameLoop>().InvokeAsync(() =>
+        {
+            Session("alice").Position = new Vec3 { X = point.X, Y = point.Y, Z = point.Z };
+            return Task.CompletedTask;
+        });
+
+        await a.SendGameAsync(SceneService.ClientNpcInteract, new ClientNpcInteractReq { DialogID = 1010125001, Areapointid = 1010121001 });
+        Assert.Equal(mount, (await Next(a, MountService.Unlock, PlayerMountUnLockNtf.Parser)).RiderId);
+        var session = Session("alice");
+        Assert.Equal(TaskState.Delivery, session.Tasks!.Infos[10101250].Status);
+        Assert.True(session.Mounts!.Mounts.ContainsKey(mount));
+        Assert.True(session.Wardrobe!.AllLightUpAppearances.ContainsKey(mount));
+        Assert.DoesNotContain(session.Items, i => i.Entry == voucher);
+
+        await a.SendGameAsync(WardrobeService.Use, new WardRobeUseAppearanceReq { AppearanceIds = { mount } });
+        await a.SendGameAsync(MountService.SetConfig, new PlayerMountsSetCfgReq { MountId = mount });
+        Assert.Equal(0, (await Next(a, MountService.SetConfig, PlayerMountsSetCfgResp.Parser)).Result);
+        await a.SendGameAsync(MountService.Ride, new PlayerRiderMountReq { Tp = (eRiderType)1 });
+        Assert.Equal(0, (await Next(a, MountService.Ride, PlayerRiderMountResp.Parser)).Result);
+        Assert.Equal(mount, MountService.Rider(session));
+    }
+
+    /// <summary>A role that passed the quest with the voucher left in its bag gets the mount at its next login, once.</summary>
+    [ClientDataFact]
+    public async Task LoginUsesAHeldVoucherOnceAndKeepsARefusedOne()
+    {
+        const int voucher = 1501018, mount = 60030060;
+        await using (var a = await InWorld("Alice"))
+        {
+            await Gm("alice", "!lvl 14");
+            await Gm("alice", $"!item {voucher} 2"); // a GM grant stays in the bag, as a voucher from before this repair did
+            Assert.Equal(2, Session("alice").Items.Where(i => i.Entry == voucher).Sum(i => i.Stack));
+            Assert.Empty(Session("alice").Mounts!.Mounts);
+        }
+        await using (var a = await InWorld("Alice", false))
+        {
+            Assert.Equal(mount, (await Next(a, MountService.Unlock, PlayerMountUnLockNtf.Parser)).RiderId);
+            await a.SendGameAsync(MountService.SetConfig, new PlayerMountsSetCfgReq()); // returns after the login's posted use
+            await Next(a, MountService.SetConfig, PlayerMountsSetCfgResp.Parser);
+            var session = Session("alice");
+            Assert.True(session.Mounts!.Mounts.ContainsKey(mount));
+            Assert.True(session.Wardrobe!.AllLightUpAppearances.ContainsKey(mount));
+            // The second one is refused as already owned, not consumed.
+            Assert.Equal(1, session.Items.Where(i => i.Entry == voucher).Sum(i => i.Stack));
+        }
+        await using (var a = await InWorld("Alice", false))
+        {
+            await a.SendGameAsync(MountService.SetConfig, new PlayerMountsSetCfgReq());
+            await Next(a, MountService.SetConfig, PlayerMountsSetCfgResp.Parser);
+            Assert.DoesNotContain(a.Inbox.Snapshot(), e => e.IsGame(MountService.Unlock));
+            Assert.Equal(1, Session("alice").Items.Where(i => i.Entry == voucher).Sum(i => i.Stack));
+            Assert.True(Session("alice").Mounts!.Mounts.ContainsKey(mount));
         }
     }
 

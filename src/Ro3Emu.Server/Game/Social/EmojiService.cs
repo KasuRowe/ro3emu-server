@@ -353,7 +353,7 @@ public sealed partial class EmojiService : IGameTicker
     }
 
     /// <summary>Target 106903 CheckAreaAction [map, region, emojiId]: counted when the emote really plays.</summary>
-    private Task QuestAsync(GameSession session) =>
+    private Task QuestAsync(GameSession session) => session.IsBot ? Task.CompletedTask : // a bot's quests are never saved
         _tasks.OnEmotePlayedAsync(session, session.Social.Emote!.EmojiId,
             (map, region) => session.SceneEntry == map && RegionsOf(map).TryGetValue(region, out var r) && r.Contains(session.Position));
 
@@ -502,7 +502,7 @@ public sealed partial class EmojiService : IGameTicker
                 // A role whose unlocks changed (an appearance lit up or ran out) saves them under its own ownership: the
                 // runtime tick may not write a role's blob.
                 if (recheck)
-                    foreach (var s in _sessions.All().Where(s => s.Role != null && s.Social.EmojiPlay != null && s.Handoff == null))
+                    foreach (var s in _sessions.Players().Where(s => s.Role != null && s.Social.EmojiPlay != null && s.Handoff == null))
                         if (Recompute(s, apply: false)) _loop.PostOwned(s, () => RefreshUnlocksAsync(s), "emote unlocks");
             }
             catch (Exception e) { _log.LogWarning(e, "emote tick"); }

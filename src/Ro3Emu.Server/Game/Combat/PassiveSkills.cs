@@ -117,7 +117,9 @@ public sealed class PassiveSkills : IGameTicker
         if (cast.SkillId == Judex && Learned(s, DoubleHolyLight) is { Own: { LogicData: [var magicChance, var magic, var physicalChance, var physical, ..] } })
             foreach (var (chance, id) in new[] { (magicChance, magic), (physicalChance, physical) })
                 // Holy Spirit Surge: "During this time, the Chance to trigger [Duple Light] becomes ${3}%".
-                if (target.Hp > 0 && (s.Buffs.Any(b => b.ConfigId / 100 == HolySpiritSurgeGroup && b.ExpireMs > _loop.NowMs) || Roll(10000) < chance) && SkillConfig.Get(_data, id) is { } row)
+                // Its Sacred Music Incarnate form (Sacred Music True Form, 1431211): "[Twin Holy Light] has a ${3}% Chance".
+                if (target.Hp > 0 && (s.Buffs.Any(b => b.ConfigId / 100 is HolySpiritSurgeGroup or ResonancePassives.SacredMusicTrueFormGroup
+                    && b.ExpireMs > _loop.NowMs) || Roll(10000) < chance) && SkillConfig.Get(_data, id) is { } row)
                     await _combat.CastExtraAsync(s, row.Row, [target]);
         // Enchant Blade: "After dealing damage, increases your DEF by ${2}% for @{1} seconds." _kLogicData [the DEF buff,
         // whose _iTime is those seconds].
@@ -133,8 +135,25 @@ public sealed class PassiveSkills : IGameTicker
             && (_combat.EffectiveSkillRow(s, (int)launch) ?? SkillConfig.Get(_data, launch)?.Row) is { } body)
         {
             await _buffs.RemoveAsync(s, live);
-            for (int i = 0; i < live.PileCount && target.Hp > 0; i++) await _combat.CastExtraAsync(s, body, [target]);
+            var center = target.Pos.Clone();
+            for (int i = 0; i < live.PileCount; i++)
+            {
+                var targets = BodyTargets(s, body, target, center);
+                if (targets.Count == 0) break;
+                await _combat.CastExtraAsync(s, body, targets);
+            }
         }
+    }
+
+    /// <summary>Neon Spotlight (Soul Echo): "ST damage becomes circular AoE damage within a ${2}-meter radius". Its form of the
+    /// body, 12345 mode 1 (Singularity1), has _kRange [300, 1] and _iTargetMax 5: the living monsters around the struck target's
+    /// point, the target first, so the next bodies still land when it falls. Otherwise the target alone.</summary>
+    private List<MonsterUnit> BodyTargets(GameSession s, JsonElement body, MonsterUnit target, Vec3 center)
+    {
+        var row = new SkillConfig(body);
+        if (row.Mode == 0 || row.Range is not [var range, ..] || range <= 0) return target.Hp > 0 ? [target] : [];
+        return [.. _combat.MonstersNear(s, center, range / 100f).Where(m => m.Hp > 0).OrderBy(m => m == target ? 0 : 1)
+            .Take((int)Math.Max(1, row.TargetMax))];
     }
 
     private async Task OnControlResistedAsync(WorldUnit unit, long sourceId, JsonElement control)

@@ -103,6 +103,7 @@ public sealed partial class AccountStore : IDisposable
             RoleWritesCommitted = Snapshots.Committed, Caches = Caches, StandingIssue = ReportStandingEconomyIssue,
             TerminalFault = HandleWriterTerminalFault,
             CommitDelayMs = Math.Clamp(options.Value.Testing.WriterCommitDelayMs, 0, 1000),
+            CacheMegabytes = Math.Clamp(options.Value.WriterCacheMegabytes, 8, 8192),
         });
         _readers = new(() => new DbReadPool(_databasePath, AccessMetrics, _metrics, _log));
         _panelReaders = new(() => new DbReadPool(_databasePath, AccessMetrics, _metrics, _log, workerCount: 2, threadPrefix: "ro3-db-panel"));
@@ -206,6 +207,14 @@ public sealed partial class AccountStore : IDisposable
     {
         plan = Prepare(plan);
         T result = await Writer.ExecuteAsync<T>(plan);
+        RecordResolvedCommit(plan, result);
+        return result;
+    }
+    /// <summary>The writer's background lane: durable upkeep that waits for an idle writer (<see cref="DbWriter.ExecuteInBackgroundAsync{T}"/>).</summary>
+    internal async Task<T> WriteInBackgroundAsync<T>(DbPlan plan, Action<TimeSpan>? ran = null)
+    {
+        plan = Prepare(plan);
+        T result = await Writer.ExecuteInBackgroundAsync<T>(plan, ran);
         RecordResolvedCommit(plan, result);
         return result;
     }
@@ -481,6 +490,7 @@ public sealed partial class AccountStore : IDisposable
     {
         plan.ResolveRoleWrites(this);
         FlushStagedFor(plan);
+        ObserveBotWrite(plan);
         var roles = plan.RolePins.Concat(plan.RoleWrites.Select(key => key.RoleId)).Distinct().ToArray();
         if (roles.Length != 0 && plan.ExpectedRevisions is null)
             throw new InvalidOperationException($"Role-writing plan {plan.Label} has no captured lifecycle vector.");

@@ -232,6 +232,21 @@ public sealed partial class WorldCoreService : IGameTicker
             await VisitsAsync(s);
         }
         if (!CurrentScene()) return;
+        // A session without a client (an in-process bot) gets no snapshot built.
+        if (s.ReceivesMessages) await SendAoiTotalAsync(s);
+        if (!CurrentScene()) return;
+        await SyncFightAsync(s, true);
+        if (!CurrentScene()) return;
+        await BoardsAsync(s);
+        if (!CurrentScene()) return;
+        await SceneVariablesAsync(s);
+        if (!CurrentScene()) return;
+        if (s.WorldState.CustomData.Count > 0) await s.SendGameAsync(CustomAll, new CustomDataChange
+        { EntityId = s.Role!.Id, CustomDatas = { s.WorldState.CustomData.Values } });
+    }
+
+    private async Task SendAoiTotalAsync(GameSession s)
+    {
         // LC_Scene_Sync._syncAOIInfos indexes #aoi_data; keep at least self in a full snapshot.
         var info = new AoIInfoTotal { AoITickMs = 50, TickNowMs = (ulong)Now };
         info.AoiData.Add(new AoIInfoSingle { EntityUuid = (ulong)s.Role!.Id });
@@ -247,15 +262,6 @@ public sealed partial class WorldCoreService : IGameTicker
             info.EntityTypes[(ulong)unit.Uid] = unit.Entity().EntityType;
         }
         await s.SendGameAsync(AoiInfo, info);
-        if (!CurrentScene()) return;
-        await SyncFightAsync(s, true);
-        if (!CurrentScene()) return;
-        await BoardsAsync(s);
-        if (!CurrentScene()) return;
-        await SceneVariablesAsync(s);
-        if (!CurrentScene()) return;
-        if (s.WorldState.CustomData.Count > 0) await s.SendGameAsync(CustomAll, new CustomDataChange
-        { EntityId = s.Role!.Id, CustomDatas = { s.WorldState.CustomData.Values } });
     }
 
     public async Task LeavingAsync(GameSession s)
@@ -480,7 +486,8 @@ public sealed partial class WorldCoreService : IGameTicker
         var boards = new Dictionary<GameSession, EntityNameBoard>();
         foreach (var s in _sessions.All().Where(Ready))
         {
-            await BoardsAsync(s, boards);
+            // Name boards are what a client draws; a session without one gets none built.
+            if (s.ReceivesMessages) await BoardsAsync(s, boards);
             if (s.WorldState.MiniMap) await MiniMapSnapshotAsync(s);
             if (s.WorldState.Flying && (!CanFly(s) || MountFlightLost(s))) await ForceLandAsync(s);
             if (s.WorldState.TemporaryLeaveUntilMs > 0 && s.WorldState.TemporaryLeaveUntilMs <= Now) await ForceLeaveAsync(s);

@@ -55,7 +55,15 @@ public sealed partial class ResonancePassives
         combat.Killed.Subscribe(OnKilledAsync);
         combat.PlayerKilled.Subscribe(OnPlayerKilledAsync);
         combat.DamageAdjusters.Subscribe(MelodyVulcanDamage);
+        combat.DamageAdjusters.Subscribe(GaleBeatDamage);
+        combat.DamageAdjusters.Subscribe(PackDiscoDamage);
         combat.MonsterDamageApplied.Subscribe(BubblesTakeDamageAsync);
+        combat.ResonanceBuffAllowed = PsalmShieldAllowed;
+        combat.ResonanceCritChance = MelodyBurstCrit;
+        // Before SkillCastingService's refresh (-10), so a buff that ends with another is gone when the skills are republished.
+        buffs.Changed.Subscribe(RuneKnightBuffsChangedAsync, order: -20);
+        buffs.Changed.Subscribe(RoyalGuardBuffsChangedAsync, order: -20);
+        buffs.ShieldStanceFull.Subscribe(ShieldStanceFullAsync);
     }
 
     private static bool Holds(GameSession s, int row) => s.ResonanceSkills.Length > 0 && Array.IndexOf(s.ResonanceSkills, row) >= 0;
@@ -123,6 +131,14 @@ public sealed partial class ResonancePassives
                 await ApplyBubblesAsync(s, action.Row, Struck(processed, hit));
                 break;
         }
+        // After Baptism's phrases: a Low Hum or Organum that finishes the Judex target must not take the phrases away.
+        await ArchBishopAsync(s, cast, action, processed, hit);
+        await RuneKnightAsync(s, cast, processed, hit);
+        await RoyalGuardAsync(s, cast);
+        await WarlockAsync(s, cast, action, processed, hit);
+        await RangerAsync(s, cast, action, processed);
+        await GuillotineAsync(s, cast);
+        await MechanicAsync(s, cast, processed, hit);
     }
 
     /// <summary>
@@ -163,6 +179,7 @@ public sealed partial class ResonancePassives
             if (_sessions.ByRole(mark.SourceId) is { } caster && Holds(caster, EmblemService.PixelThrust))
                 await ResetAsync(killer, caster, PhantomThrust);
         await DelusionKillAsync(killer);
+        await PackDiscoKillAsync(killer);
     }
 
     /// <summary>A cooldown of another caster than the one in hand is changed in that caster's own work.</summary>

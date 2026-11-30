@@ -98,8 +98,13 @@ public sealed partial class CombatEffectsService
         if (await StartChannelAsync(s, action)) return;
         if (Script(row) == "VenomSplasher") { await PlantDynamiteAsync(s, action); return; }
         if (Script(row) == "BombSuicide1") { await EnergyReleaseAsync(s, action); return; }
-        if (Script(row) == "AxeLeapAttack") { await HighEnergyTakeOffAsync(s, action); return; }
-        if (Script(row) == "huixuanshizizhan") { await ApplyEffectsAsync(s, WithRow(action, await CrossRipperRowAsync(s, row)), action.Request.TargetPos ?? action.Origin); return; }
+        // High-Energy Impact and its Melody forms (Soul Echo): the take-off rows, each landing ten rows up.
+        if (Script(row) is "AxeLeapAttack" or "AxeLeapAttackS1BD1" or "AxeLeapAttackS1BD2") { await HighEnergyTakeOffAsync(s, action); return; }
+        if (Script(row) is "huixuanshizizhan" or "huixuanshizizhanS1") // its Graffiti Mastery form (Soul Echo) spends the blades too
+        {
+            await ApplyEffectsAsync(s, WithRow(action, await CrossRipperRowAsync(s, row)), action.Request.TargetPos ?? action.Origin);
+            return;
+        }
         await ApplyEffectsAsync(s, action, action.Request.TargetPos ?? action.Origin);
     }
 
@@ -160,15 +165,18 @@ public sealed partial class CombatEffectsService
         if (radiusOverride == null && GameData.Int(row, "_iRelease") is not (SkillRelease.Lock or SkillRelease.DragRect
             or SkillRelease.DragCircle)) center = action.Origin;
         float height = GameData.Int(row, "_iAreaHeightRange") / 100f;
+        // Read once for every candidate below, not by name from the row per candidate.
+        bool dash = Script(row) is "yingliu" or "yingliuS1";
+        var area = PetCombatService.SkillArea.Of(row);
         // A radius override is a plain circle around the given center; otherwise the row's own area.
         bool InShape(MonsterUnit m) => radiusOverride is { } radius
             ? (height <= 0 || MathF.Abs(m.Y - center.Y) <= height) && Distance(center, m.Pos) <= radius + 0.1f
-            : Script(row) is "yingliu" or "yingliuS1" ? InDashStrip(row, action, m.Pos)
-            : SkillAreaContains(row, action.Origin, center, action.Request.Face, m.Pos);
+            : dash ? InDashStrip(row, action, m.Pos)
+            : area.Contains(action.Origin, center, action.Request.Face, m.Pos);
         var map = _world.Map(s.WorldScene);
         // Only the units near the area are tested (a field map holds ~1500 and every area hit tested them all); the
         // bound holds every shape InShape accepts, so the result is the same set in the same order.
-        IEnumerable<WorldUnit> candidates = Script(row) is "yingliu" or "yingliuS1" ? map.Units
+        IEnumerable<WorldUnit> candidates = dash ? map.Units
             : map.Near(center.X, center.Z, (radiusOverride ?? AreaBound(row)) + MapInstance.CellSize);
         return [.. candidates.OfType<MonsterUnit>().Where(m => m.Hp > 0 && CanHitMonster(s, m) && Relation(row, false, race: m.Template.Race) && InShape(m))
             .OrderBy(m => Distance(center, m.Pos)).ThenBy(m => m.Uid).Take(max)];
@@ -324,8 +332,9 @@ public sealed partial class CombatEffectsService
         var around = ctx.Field != null || new SkillConfig(ctx.Row).Release is SkillRelease.DragRect or SkillRelease.DragCircle
             ? ctx.Center : ctx.Action.Origin;
         bool rectangle = ctx.Field != null && new SkillConfig(ctx.Row).Range.Length > 1;
+        var area = PetCombatService.SkillArea.Of(ctx.Row);
         allies.AddRange(AlliesAround(s, ctx.Row, ctx.Script, around, p => rectangle
-            ? SkillAreaContains(ctx.Row, ctx.Action.Origin, ctx.Center, ctx.Action.Request.Face, p.Position)
+            ? area.Contains(ctx.Action.Origin, ctx.Center, ctx.Action.Request.Face, p.Position)
             : p == s || radius > 0 && Distance(p.Position, around) <= radius));
         if (allies.Count == 0 && Relation(ctx.Row, true, true)) allies.Add(s);
         return allies;
@@ -431,7 +440,8 @@ public sealed partial class CombatEffectsService
             if (ctx.Field == null)
                 foreach (var tuple in Tuples(ctx.Row, "_kBuff1"))
                     if (ctx.CanApplyMoreEffects() && RollBuff(tuple, out int id, out int duration)
-                        && SkillBuffAllowed?.Invoke(s, recipient, id) != false && JobAllowsBuff(ctx.Script, id, recipient) && !ComesFromALoop(ctx.Script, id))
+                        && SkillBuffAllowed?.Invoke(s, recipient, id) != false && JobAllowsBuff(ctx.Script, id, recipient) && !ComesFromALoop(ctx.Script, id)
+                        && ResonanceBuffAllowed?.Invoke(s, recipient, id, ctx.Action.Id) != false && (recipient == s || !BuffsTheCasterOnly(ctx.Script)))
                     {
                         if (!buffed.Contains(recipient)) buffed.Add(recipient);
                         // "For each enemy hit, You gain a Shield": a stacking shield (Rift Impact, _iMaxStack 3) lands once per enemy, up to its stack.
@@ -461,7 +471,7 @@ public sealed partial class CombatEffectsService
                 _monsters.AddHealHatred(s, recipient, actual);
                 await HealedAsync.InvokeAsync(s, actual);
             }
-            await CleanseByTextAsync(recipient, ctx.Row, ctx.Script);
+            if (recipient == s || !BuffsTheCasterOnly(ctx.Script)) await CleanseByTextAsync(recipient, ctx.Row, ctx.Script);
             if (CleanseKinds(ctx.Row) is { Length: > 0 } kinds)
                 foreach (var buff in recipient.Buffs.Where(b => BuffConfig.Get(_data, b.ConfigId) is { } config && Cleanses(kinds, config)).ToArray())
                     await _buffs.RemoveAsync(recipient, buff);
@@ -684,8 +694,7 @@ public sealed partial class CombatEffectsService
     /// in front of it: the 1 m is (inferred) from Charge_Attack's "a point @{2} m in front of the designated ST enemy" and
     /// its _kDescData 1. Warg Strike's 1331203 and Warg Hunt (Ranged)'s 1333014 are in no m_kShows entry, so the move is the
     /// server's; each row's first attack point meets its charge gfx (fx_skill_wugstrike_02 at 0, fx_skill_wugdash_01 at 0.133).
-    /// Not here: Axe Tornado's
-    /// enhanced form (AxeTornadoProS1BD2) pulls only under Enhance; knock-ups (Sonic Burst, Energy Release) move nobody.
+    /// Not here: knock-ups (Sonic Burst, Energy Release) move nobody.
     /// </summary>
     internal static readonly IReadOnlyDictionary<string, (DisplaceKind Kind, int DescIndex, float Metres)> Displacements =
         new Dictionary<string, (DisplaceKind, int, float)>
@@ -730,6 +739,7 @@ public sealed partial class CombatEffectsService
             ["MoonSlasher2"] = (DisplaceKind.TargetPull, -1, 1),          // Spear Formation - Crescent Moon: "pulls the targets closer"
             ["MoonSlasher2s1"] = (DisplaceKind.TargetPull, -1, 1),
             ["AxeTornadoProS1BD1"] = (DisplaceKind.TargetPull, -1, 1),    // "pulling them toward the tornado's center" (around you)
+            ["AxeTornadoProS1BD2"] = (DisplaceKind.TargetPull, -1, 1),    // Melody Tidal Wave's, with Melody Hurricane's pull
             ["AxeLeapAttackS1BD2"] = (DisplaceKind.TargetPull, -1, 1),    // "pulling them toward the center of the attack" (below you)
             ["AxeLeapAttack2S1BD2"] = (DisplaceKind.TargetPull, -1, 1),
             ["QunTiShouShu"] = (DisplaceKind.TargetPull, -1, 1),          // AoE Surgery: "Aliot pulls in up to ${2} enemies"
@@ -767,6 +777,7 @@ public sealed partial class CombatEffectsService
         ["MoonSlasher2"] = 1234212,
         ["MoonSlasher2s1"] = 1234212,
         ["AxeTornadoProS1BD1"] = 1234212,
+        ["AxeTornadoProS1BD2"] = 1234212,
         ["AxeLeapAttackS1BD2"] = 1234212,
         ["AxeLeapAttack2S1BD2"] = 1234212,
         ["QunTiShouShu"] = 1234212,
@@ -1126,7 +1137,7 @@ public sealed partial class CombatEffectsService
     {
         // Heal's enemy values are its second pair; AcolyteBD11 is its mode row under Holy Healing Light, with the same pairs and text.
         var (amount, result) = Damage(attacker, MonsterFighter(target), row, script is "Heal" or "AcolyteBD11" ? 1 : Math.Max(SonicBlowBranch(s, target, row), DamageBranch(s, target, row)),
-            GuardianPetRules.CriticalChance(row) + SkillParameterRules.CritChance(s, _data, row),
+            GuardianPetRules.CriticalChance(row) + SkillParameterRules.CritChance(s, _data, row) + (_combat.ResonanceCritChance?.Invoke(s, row) ?? 0),
             GuardianPetRules.CriticalAtHp(row, target.Hp, target.Template.MaxHp));
         if (row.TryGetProperty("_ro3GuardianFixedHit", out var fixedValue))
             return (GuardianPetRules.DirectDamage(row, fixedValue.GetInt64()), DamageHitResult.Normal);

@@ -368,14 +368,16 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
     /// A monster outside the map's spawn groups (field MVPs): no group respawn, the caller decides when it comes back.
     /// </summary>
     public async Task<MonsterUnit?> SpawnSingleAsync(long scene, int npcId, MapPoint at, long instanceId = 0,
-        int hpRatio = 10000, int damageRatio = 10000, MonsterTemplate? customTemplate = null, bool grounded = true)
+        int hpRatio = 10000, int damageRatio = 10000, MonsterTemplate? customTemplate = null, bool grounded = true,
+        IEnumerable<CustomData>? customData = null)
         => await SpawnSingleAsync(instanceId == 0 ? RuntimeMapKey.Public(scene) : RuntimeMapKey.Private(scene, instanceId),
-            npcId, at, hpRatio, damageRatio, customTemplate, grounded);
+            npcId, at, hpRatio, damageRatio, customTemplate, grounded, customData);
 
     /// <summary>Spawn an independent actor on an explicit public line/private room/event runtime; <paramref name="grounded"/>
     /// false keeps the given height (NpcLevelPointRespawnConfig _iNotGroundBorn).</summary>
     public async Task<MonsterUnit?> SpawnSingleAsync(RuntimeMapKey runtime, int npcId, MapPoint at,
-        int hpRatio = 10000, int damageRatio = 10000, MonsterTemplate? customTemplate = null, bool grounded = true)
+        int hpRatio = 10000, int damageRatio = 10000, MonsterTemplate? customTemplate = null, bool grounded = true,
+        IEnumerable<CustomData>? customData = null)
     {
         if ((customTemplate ?? Template(npcId)) is not { } template || template.NpcId != npcId
             || _worldData.Map(runtime.SceneEntry) is not { } map
@@ -404,6 +406,7 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
                 DamageRatio = damageRatio,
                 NextRoamMs = NowMs + _random.Next(template.RoamTimeMs), Brain = this,
             };
+            if (customData != null) monster.CustomData.AddRange(customData); // in its first AOI entity
             state?.Units.Add(monster);
             await _world.AddUnitAsync(monster);
             if (state is not { Retired: true })
@@ -620,7 +623,7 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
     }
 
     private bool MayEngage(MonsterUnit m, GameSession target) =>
-        !m.Dead && !m.StaysOutOfBattle && m.WorldScene == target.WorldScene && TargetVisible?.Invoke(m, target) != false
+        !m.Dead && !m.StaysOutOfBattle && m.WorldScene == target.WorldScene && !Bots.BotBrain.Sleeps(target) && TargetVisible?.Invoke(m, target) != false
         && Spares?.Invoke(m, target) != true && (m.Template.SpeedCm != 0 || m.Template.AttackRange > 0);
 
     /// <summary>
@@ -725,7 +728,8 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
         var target = m.Target!;
         UpdateHatred(m, now); // MonsterService.Hatred: decline, and entries gone stale or far dropped
         bool hidden = TargetHidden?.Invoke(target) == true;
-        bool lost = target.Role == null || target.Dead || target.SceneLoading || !hidden && TargetVisible?.Invoke(m, target) == false
+        // A sleeping bot (its map has no real player) takes no part in a fight: it neither acts nor is written.
+        bool lost = target.Role == null || target.Dead || target.SceneLoading || Bots.BotBrain.Sleeps(target) || !hidden && TargetVisible?.Invoke(m, target) == false
                     || target.WorldScene != m.WorldScene || OutOfLeash(m, target.Position.X, target.Position.Z) || !m.ThreatTable.ContainsKey(target);
         if (lost)
         {
@@ -758,7 +762,7 @@ public sealed partial class MonsterService : IMonsterBrain, IGameTicker
         // A way round a wall runs before the surround ring: a step toward the slot would turn it back into the wall.
         // A slot with no line to the target (behind a wall) is not taken: the monster would leave its shot to stand there.
         if (!(inReach && SwingHolds(m, now)) && (inReach || !OnDetour(m)) && SurroundSlot(m, target) is { } slot
-            && SlotInLine(m, slot, target) && WalksToSlot(m, map, slot, inReach, now)) return;
+            && SlotInLine(m, slot, target) && WalksToSlot(m, map, slot, inReach, dist, now)) return;
         if (inReach)
         {
             EndDetour(m);

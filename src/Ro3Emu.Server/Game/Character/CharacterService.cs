@@ -15,7 +15,7 @@ namespace Ro3Emu.Server.Game;
 /// requests that change them. Numbers come from the client's own tables (AttriBaseLvConfig, AttributeConversionConfig,
 /// BaseLvConfig, JobLvConfig, BasePointConfig, EquipConfig).
 /// </summary>
-public sealed partial class CharacterService(RoleStore roles, ItemStore itemStore, GameData data, ILogger<CharacterService> log)
+public sealed partial class CharacterService(RoleStore roles, ItemStore itemStore, GameData data, ILogger<CharacterService> log, GameLoop loop)
 {
     public const uint RoleBaseInfoSync = 5066;
     public const uint BaseAttrSync = 5067;
@@ -97,6 +97,8 @@ public sealed partial class CharacterService(RoleStore roles, ItemStore itemStor
     internal Func<GameSession, MonsterUnit, Ownership.ReservationKey[]>? GetKillTaskParticipantKeys { get; set; }
     internal Action<GameSession, MonsterUnit, RewardSettlement>? StageKillTaskObligations { get; set; }
     internal TimeProvider UseClock { get; set; } = TimeProvider.System;
+    /// <summary>The held bag sync of kills (KillBagSync); null in hosts that do not wire it.</summary>
+    internal KillBagSync? KillBags { get; set; }
 
     /// <summary>What a new character finds in the bag: Beginner Potions, a Novice Dagger, a Cotton Shirt, some Zeny.</summary>
     internal static readonly (int Entry, int Count)[] StarterKit = [(1000000, 20), (2010121, 1), (2550120, 1), (ZenyId, 1000)];
@@ -249,6 +251,7 @@ public sealed partial class CharacterService(RoleStore roles, ItemStore itemStor
         CharacterInventoryService.CaptureEconomicSync(session, id, snapshot);
     internal JsonElement? StrengthenRow(int grid, int level) => _inventory.StrengthenRow(grid, level);
     internal JsonElement? RefineRow(int grid, int level) => _inventory.RefineRow(grid, level);
+    internal HashSet<int> WornGrids(IEnumerable<InvItem> worn) => _inventory.WornGrids(worn);
     internal int Resonance(GameSession session, string table) => _inventory.Resonance(session, table);
     internal void SaveEquipLevels(GameSession session) => _inventory.SaveEquipLevels(session);
     internal Task EquipLevelsChangedAsync(GameSession session, bool persist = true) => _inventory.EquipLevelsChangedAsync(session, persist);

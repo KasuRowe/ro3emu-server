@@ -91,6 +91,35 @@ public sealed class ServerOptions
     /// </summary>
     public int MeditationRecoveryPercent { get; set; } = 100;
 
+    /// <summary>
+    /// Each pet faction's own bonus (#685): PetBaseConfig _iCamp to [AttributeConfig id, value] entries, as
+    /// PublicParamConfig.PetCampDestinyAttribute holds them (the value in 1/10000 of the attribute's _iPreAttri, from 0 to
+    /// 10000). Empty by default, the original: the client reads the Destiny row for every camp (PetCampRules), so all four
+    /// factions give the same bonus. A camp left out keeps that row. The login sends the lists ("petcamp" over message
+    /// 77012) to the client hook Ro3Emu.ClientHooks.PetCampBonus, so the pet panels show the bonus the server applies.
+    /// </summary>
+    public Dictionary<int, Dictionary<int, int>> PetCampAttributes { get; set; } = [];
+
+    /// <summary>
+    /// How long a stop (Ctrl+C, SIGTERM, the panel, POST /ro3emu/shutdown) waits for every online character to be logged
+    /// out and saved before the process exits. Logouts run one after another at roughly 80 a second, so 120 seconds covers
+    /// a few thousand players; a stop that runs out of time exits without the clean-shutdown marker. Accepted from 5 to
+    /// 3600. A service manager must allow more than this plus 30 seconds (systemd TimeoutStopSec, docs/guide/hosting.md).
+    /// </summary>
+    public int ShutdownDrainSeconds { get; set; } = 120;
+
+    /// <summary>
+    /// A kill that only adds to currencies and existing stacks holds its bag sync (5009) until the player has not killed
+    /// for this many milliseconds, then one 5009 carries everything (Game/Character/KillBagSync.cs, inferred; server
+    /// tuning): one 5009 per kill made the client stall for about 100 ms on every kill (#708). 0 sends one 5009 per kill.
+    /// Accepted from 0 to 10000.
+    /// </summary>
+    public int KillBagSyncMs { get; set; } = 2000;
+
+    /// <summary>The longest a held kill bag sync waits while the player keeps killing, in milliseconds (at least
+    /// <see cref="KillBagSyncMs"/>). Accepted from 0 to 60000.</summary>
+    public int KillBagSyncMaxMs { get; set; } = 15000;
+
     /// <summary>Game-message JSON log (data/logs/traffic-*.jsonl): "off", "on" or a comma-separated account list.
     /// Formatting and writes run off the game loop; keep it off for load tests and production.</summary>
     public string TrafficLog { get; set; } = "off";
@@ -182,8 +211,19 @@ public sealed class ServerOptions
     /// <summary>In-game bug reports (FeedbackService, docs/guide/feedback.md).</summary>
     public FeedbackOptions Feedback { get; set; } = new();
 
+    /// <summary>In-process players that populate the towns of a single-player realm (Game/Bots). Off by default.</summary>
+    public SoloWorldOptions SoloWorld { get; set; } = new();
+
     /// <summary>Database copies in DataDir/backups (DatabaseBackup).</summary>
     public BackupOptions Backup { get; set; } = new();
+
+    /// <summary>SQLite page cache of the database writer, in MB (inferred; server tuning). The writer's indexes (receipts,
+    /// sources, ledger legs, items) outgrow a small cache on a realm of several GB, and every miss is a disk read inside a
+    /// write transaction that every other save waits behind.</summary>
+    public int WriterCacheMegabytes { get; set; } = 256;
+
+    /// <summary>Every this many minutes the server log gets where the game loop spent its time (LoopProfileLog; 0 off).</summary>
+    public int LoopProfileLogMinutes { get; set; } = 10;
 
     /// <summary>Run SQLite PRAGMA quick_check(5) on startup before opening the writer. Fails fast on a corrupt file.</summary>
     public bool StartupIntegrityCheck { get; set; } = true;
@@ -367,6 +407,36 @@ public sealed class ServerOptions
     /// "!testing" changes them in memory.
     /// </summary>
     public TestingOptions Testing { get; set; } = new();
+}
+
+/// <summary>
+/// A single-player realm's in-process players (Game/Bots): not the original game. They log in through the same handlers
+/// as clients, stand in the towns and are shown to players; nothing of theirs is saved after their creation. Run them on
+/// a realm of their own (its own DataDir): their accounts and roles live in that database.
+/// </summary>
+public sealed class SoloWorldOptions
+{
+    /// <summary>How many bots log in at start; 0 (default) turns the feature off. Accepted from 0 to 5000.</summary>
+    public int Bots { get; set; }
+
+    /// <summary>The towns bots are spread over (scene ids), each filled below its public line's soft limit so a player
+    /// shares the first line with them. Unset: <see cref="DefaultTowns"/>.</summary>
+    public long[]? Towns { get; set; }
+
+    /// <summary>Prontera, Izlude, Payon, Archer Village, Geffen, Morroc, Alberta: outdoor towns the client loads, with nav grids
+    /// and public lines (MapConfig _iRoleAlert 200 or 75).</summary>
+    public static readonly long[] DefaultTowns = [10100, 10101, 10200, 10201, 10300, 10500, 10600];
+
+    /// <summary>The field maps farming bots fight on (scene ids). Unset: <see cref="DefaultFields"/>.</summary>
+    public long[]? Fields { get; set; }
+
+    /// <summary>The share of bots that farm (0 to 1, inferred default 0.4), each field filled to half its public line's soft
+    /// limit at most; the rest stand in the towns.</summary>
+    public double FieldShare { get; set; } = 0.4;
+
+    /// <summary>Prontera South Gate (a new role's first map) and East Gate: Lunatic, Pupa, Poring and Fabre, levels 3 to 8
+    /// (NPCConfig _iLevel), monsters a Novice can beat.</summary>
+    public static readonly long[] DefaultFields = [10111, 10110];
 }
 
 /// <summary>

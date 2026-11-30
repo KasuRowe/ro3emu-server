@@ -28,6 +28,10 @@ public abstract class WorldUnit
     public float Z { get; set; }
     public float Face { get; set; }
 
+    /// <summary>The realm's clock, assigned when the unit is added to a map.</summary>
+    internal TimeProvider Clock { get; set; } = TimeProvider.System;
+    protected long NowMs => Clock.GetUtcNow().ToUnixTimeMilliseconds();
+
     /// <summary>The grid cell the unit is filed under (MapInstance).</summary>
     internal (int X, int Z) Cell { get; set; }
 
@@ -62,7 +66,7 @@ public sealed class MapInstance(long sceneEntry, World world) : IGameTicker
 
     private readonly List<WorldUnit> _units = [];
     // Membership for Contains: every walk's unit refresh asks it per candidate, and a field map holds ~1500 units
-    // (as a list scan it was 13% of the loop's work at 500 players, stage G).
+    // (as a list scan it was 13% of the loop's work at 500 players).
     private readonly HashSet<WorldUnit> _members = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(int, int), List<WorldUnit>> _cells = [];
     private readonly List<WorldUnit> _far = [];
@@ -80,6 +84,7 @@ public sealed class MapInstance(long sceneEntry, World world) : IGameTicker
 
     internal void Add(WorldUnit unit)
     {
+        unit.Clock = world.Clock;
         _resting = false;
         _units.Add(unit);
         _members.Add(unit);
@@ -141,24 +146,29 @@ public sealed class MapInstance(long sceneEntry, World world) : IGameTicker
     internal const int RestingTickEvery = 20;
     private bool _resting;
     private int _skipped;
+    private int _dormantPhase;
 
     /// <summary>
     /// A field map keeps its monsters after its players leave, so a server ends up ticking every map anyone visited.
     /// While no player is on the map and every unit rested after the last pass, the map wakes once a second; that
-    /// pass only moves the monsters' roam clocks (MonsterService.Dormant). A unit added or a player arriving makes it
-    /// tick every time again. (inferred: no client shows such a map, the original server's schedule is unknown)
+    /// pass only moves the monsters' roam clocks (MonsterService.Dormant). Even when players are on the map, unseen
+    /// resting monsters (no viewers, not walking/fighting/returning/marching) only advance their roam clock once a
+    /// second instead of 20 times a second. A unit added or a player arriving wakes it straight away.
     /// </summary>
     public void Tick(GameTime time)
     {
         bool unseen = !world.HasPlayers(sceneEntry);
         if (unseen && _resting && ++_skipped < RestingTickEvery) return;
         _skipped = 0;
+        bool tickDormant = unseen || _dormantPhase == 0;
+        _dormantPhase = (_dormantPhase + 1) % RestingTickEvery;
         bool resting = unseen;
         _ticking.AddRange(_units);
         try
         {
             foreach (var unit in _ticking)
             {
+                if (!tickDormant && unit.Resting) continue;
                 unit.Tick(this, time);
                 if (resting) resting = unit.Resting;
             }

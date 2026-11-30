@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Sockets;
 using System.Threading.Channels;
@@ -17,8 +18,8 @@ public sealed class PhonestChannel : IAsyncDisposable
     /// <summary>Largest accepted client frame. The client's biggest requests (settings blobs, chat) are a few KB.</summary>
     private const int MaxFrame = 1024 * 1024;
     /// <summary>Plain bytes one socket read may inflate to (a decompression bomb of many small valid frames): zlib can reach
-    /// about 1000:1, so a full read could reach 64 MiB. Ordinary coalesced frames are far below this (inferred).</summary>
-    private const int MaxInflatedPerRead = 16 * 1024 * 1024;
+    /// about 1000:1, so a full 16 KB read could reach 16 MiB. Ordinary coalesced frames are far below this (inferred).</summary>
+    private const int MaxInflatedPerRead = 4 * 1024 * 1024;
     /// <summary>
     /// Bytes queued for one connection's writer before it counts as a stalled reader. Past it the connection is closed
     /// (reconnect = full resync) rather than letting the queue grow without bound or dropping reliable messages.
@@ -99,17 +100,22 @@ public sealed class PhonestChannel : IAsyncDisposable
 
     public async Task RunAsync(FrameHandler handler, CancellationToken ct)
     {
-        var buf = new byte[64 * 1024];
+        // Zero-byte receive pins 0 bytes while the socket is idle; a 16 KB buffer is rented from ArrayPool
+        // only when bytes are ready to read, eliminating 32-64 KB pinned heap per idle player at 2000+ CCU.
         while (!ct.IsCancellationRequested)
         {
-            int n = await _socket.ReceiveAsync(buf, SocketFlags.None, ct);
-            Metrics?.ReceivedBytes(n);
-            if (n == 0) { Volatile.Write(ref _closing, 1); return; }
-            if (_inboundConverted) BeginConverted(buf.AsSpan(0, n));
-            else
+            await _socket.ReceiveAsync(Memory<byte>.Empty, SocketFlags.None, ct);
+            var buf = ArrayPool<byte>.Shared.Rent(16 * 1024);
+            int n;
+            try
             {
-                _pending.Write(buf, 0, n);
+                n = await _socket.ReceiveAsync(buf.AsMemory(0, 16 * 1024), SocketFlags.None, ct);
+                Metrics?.ReceivedBytes(n);
+                if (n == 0) { Volatile.Write(ref _closing, 1); return; }
+                if (_inboundConverted) BeginConverted(buf.AsSpan(0, n));
+                else _pending.Write(buf, 0, n);
             }
+            finally { ArrayPool<byte>.Shared.Return(buf); }
             await DrainFramesAsync(handler);
         }
     }
@@ -318,6 +324,8 @@ public sealed class PhonestChannel : IAsyncDisposable
                     sent += n; // partial sends continue with the converted bytes, never converting again
                 }
                 Metrics?.SentBatch(frames, bytes.Length, calls, partial);
+                // Reclaim oversized high-water buffers after a large burst (e.g. login sync) so idle connections stay small.
+                if (batch.Capacity > 32 * 1024) batch = new MemoryStream();
             }
         }
         catch (Exception e) when (e is SocketException or ObjectDisposedException)

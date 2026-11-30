@@ -8,6 +8,9 @@ namespace Ro3Emu.Server.Maps;
 /// <summary>A server-chosen spot on a map: position and facing in degrees.</summary>
 public readonly record struct MapPoint(float X, float Y, float Z, float Face);
 
+/// <summary>A scene editor group (m_kGroups): its name and the ids of its member points (itemIdList).</summary>
+public sealed record SceneGroup(int Id, string Name, IReadOnlyList<long> Points);
+
 /// <summary>NpcTag of the scene-editor kNpcList (enum_NpcTagType): what a world NPC entry is.</summary>
 public enum WorldNpcKind { Npc = 2, Portal = 26, Kafra = 28 }
 
@@ -91,6 +94,9 @@ public sealed class MapWorld
     /// <summary>The points of each patrol of kPatrolList, id -> (x, y, z) list (what a scripted scene's unit flies).</summary>
     public IReadOnlyDictionary<long, IReadOnlyList<(float X, float Y, float Z)>> PatrolPaths { get; init; } =
         new Dictionary<long, IReadOnlyList<(float X, float Y, float Z)>>();
+
+    /// <summary>Every m_kGroups entry by name and member ids (the members' positions are in <see cref="Points"/>).</summary>
+    public IReadOnlyList<SceneGroup> SceneGroups { get; init; } = [];
 
     /// <summary>Dungeon m_kGroups joined to m_kMonsterSpawnPoints; templates/timing belong to PetFloorConfig.</summary>
     public IReadOnlyDictionary<int, IReadOnlyList<SpawnPoint>> DungeonGroups { get; init; } = new Dictionary<int, IReadOnlyList<SpawnPoint>>();
@@ -206,6 +212,28 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
     private HashSet<long>? _kafraDestinations;
 
     private string Dir(string sub) => Path.Combine(options.Value.GameDataDir ?? options.Value.DataDir, sub);
+
+    /// <summary>The default born point of a scene editor file (m_kBornPoints, the isDefault one, else the first).</summary>
+    private static MapPoint? DefaultBorn(JsonElement se)
+    {
+        if (!se.TryGetProperty("m_kBornPoints", out var borns) || borns.ValueKind != JsonValueKind.Array) return null;
+        var list = borns.EnumerateArray().ToList();
+        var chosen = list.FirstOrDefault(b => b.TryGetProperty("isDefault", out var d) && d.ValueKind == JsonValueKind.True);
+        if (chosen.ValueKind == JsonValueKind.Undefined && list.Count > 0) chosen = list[0];
+        return chosen.ValueKind != JsonValueKind.Undefined && chosen.TryGetProperty("position", out var pos)
+            ? new MapPoint(WorldNpc.Float(pos, "x"), WorldNpc.Float(pos, "y"), WorldNpc.Float(pos, "z"), WorldNpc.Float(chosen, "direction"))
+            : null;
+    }
+
+    /// <summary>The default born point of a MapResource scene no map or dungeon row loads (its _kResource's
+    /// "_sceneeditor" file), or null without one.</summary>
+    public MapPoint? ResourceBorn(long mapResourceId)
+    {
+        if (MapResource.Get(data, mapResourceId)?.Resource is not { Length: > 0 } scene
+            || DataFiles.Find(Dir("sceneeditor"), scene + "_sceneeditor.json") is not { } path) return null;
+        using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
+        return DefaultBorn(doc.RootElement);
+    }
 
     /// <summary>The map, or null for an unknown scene entry.</summary>
     public MapWorld? Map(long sceneEntry)
@@ -364,14 +392,7 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
                 ? new MapPoint(WorldNpc.Float(pos, "x"), WorldNpc.Float(pos, "y"), WorldNpc.Float(pos, "z"), WorldNpc.Float(p, faceField))
                 : null;
 
-        MapPoint? born = null, revive = null;
-        if (se.TryGetProperty("m_kBornPoints", out var borns) && borns.ValueKind == JsonValueKind.Array)
-        {
-            var list = borns.EnumerateArray().ToList();
-            var chosen = list.FirstOrDefault(b => b.TryGetProperty("isDefault", out var d) && d.ValueKind == JsonValueKind.True);
-            if (chosen.ValueKind == JsonValueKind.Undefined && list.Count > 0) chosen = list[0];
-            if (chosen.ValueKind != JsonValueKind.Undefined) born = Point(chosen, "direction");
-        }
+        MapPoint? born = DefaultBorn(se), revive = null;
         if (se.TryGetProperty("m_kResurrectionPointList", out var revives) && revives.ValueKind == JsonValueKind.Array && revives.GetArrayLength() > 0)
             revive = Point(revives[0], "direction");
 
@@ -435,7 +456,8 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
         {
             SceneEntry = sceneEntry, Born = born, Revive = revive, Npcs = npcs, Points = points, OffGroundPoints = map.OffGroundPoints,
             Nav = map.Nav, SpawnGroups = spawnGroups,
-            GatheringPoints = LoadGatheringPoints(se, sceneEntry), DungeonGroups = LoadDungeonGroups(se), Regions = LoadRegions(se),
+            GatheringPoints = LoadGatheringPoints(se, sceneEntry), DungeonGroups = LoadDungeonGroups(se), SceneGroups = LoadSceneGroups(se),
+            Regions = LoadRegions(se),
             GuideRoutes = SceneEditorGuides.RouteIds(se), GuidePaths = SceneEditorGuides.Paths(se), PatrolPaths = SceneEditorGuides.Patrols(se),
             AirWalls = SceneEditorAirWalls.Read(se)
         };
@@ -457,11 +479,28 @@ public sealed partial class WorldData(IOptions<ServerOptions> options, GameData 
         return regions;
     }
 
+    /// <summary>The scene editor's groups (m_kGroups), read by <see cref="LoadSceneGroups"/> and <see cref="LoadDungeonGroups"/>.</summary>
+    private const string GroupsField = "m_kGroups";
+
+    private static List<SceneGroup> LoadSceneGroups(JsonElement se)
+    {
+        var groups = new List<SceneGroup>();
+        if (!se.TryGetProperty(GroupsField, out var gs) || gs.ValueKind != JsonValueKind.Object) return groups;
+        foreach (var g in gs.EnumerateObject())
+        {
+            if (!g.Value.TryGetProperty("itemIdList", out var ids) || ids.ValueKind != JsonValueKind.Array) continue;
+            string name = g.Value.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString()! : "";
+            groups.Add(new SceneGroup((int)GameData.Int(g.Value, "Id"), name,
+                [.. ids.EnumerateArray().Select(id => (long)(GameData.Number(id) ?? 0)).Where(id => id > 0)]));
+        }
+        return groups;
+    }
+
     /// <summary>use DungeonConfig's dg01 editor, retaining every member point.</summary>
     private static Dictionary<int, IReadOnlyList<SpawnPoint>> LoadDungeonGroups(JsonElement se)
     {
         var groups = new Dictionary<int, IReadOnlyList<SpawnPoint>>();
-        if (!se.TryGetProperty("m_kGroups", out var gs) || gs.ValueKind != JsonValueKind.Object
+        if (!se.TryGetProperty(GroupsField, out var gs) || gs.ValueKind != JsonValueKind.Object
             || !se.TryGetProperty("m_kMonsterSpawnPoints", out var ps) || ps.ValueKind != JsonValueKind.Object) return groups;
         foreach (var g in gs.EnumerateObject())
         {

@@ -12,10 +12,16 @@ public sealed partial class DbWriter : IDisposable
     public const int MaxDurableJobs = 1024, MaxDurableBytes = 4 * 1024 * 1024, MaxLazyBytes = 4 * 1024 * 1024;
     private const int MaxLazyJobs = 1024;
     private readonly object _gate = new();
+    // Plans whose own statements ran in a committed transaction (not a replay of their receipt): only such a commit may
+    // write the bytes it declared through to the role snapshot. Weak: a plan is forgotten with its caller.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbPlan, object> _ranStatements = [];
+    private static readonly object Ran = new();
+    internal bool RanStatements(DbPlan plan) => _ranStatements.TryGetValue(plan, out _);
     private readonly Queue<Job> _durable = new(), _lazy = new(), _background = new();
     private readonly Thread _thread;
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly string _connectionString;
+    private readonly DbWriterStartup _startup;
     private readonly ServerMetrics? _serverMetrics;
     private readonly DbAccessMetrics _metrics;
     private readonly ILogger? _log;
@@ -37,16 +43,15 @@ public sealed partial class DbWriter : IDisposable
     /// <summary>Load tests only (Ro3Emu:Testing:WriterCommitDelayMs): this thread sleeps before every group commit, so
     /// a fast local disk behaves like a slow VPS disk and every loop wait on the writer shows up.</summary>
     internal int CommitDelayMs { get; init; }
-    /// <summary>The writer connection's SQLite page cache (ServerOptions.WriterCacheMegabytes).</summary>
-    internal int CacheMegabytes { get; init; } = 32;
 
     private sealed record Job(DbPlan Plan, bool Lazy, TaskCompletionSource<object?> Done, long EnqueuedAt, bool Background = false,
         Action<TimeSpan>? Ran = null);
 
     public DbWriter(string connectionString, DbAccessMetrics metrics, ServerMetrics? serverMetrics = null, ILogger? log = null,
-        TimeSpan? stopTimeout = null)
+        TimeSpan? stopTimeout = null, DbWriterStartup? startup = null)
     {
         _connectionString = connectionString;
+        _startup = startup ?? new();
         _metrics = metrics;
         _serverMetrics = serverMetrics;
         _log = log;
@@ -60,8 +65,6 @@ public sealed partial class DbWriter : IDisposable
     internal Action<string>? BeforeCommitForTest { get; set; }
     internal Action? BeforeGroupCommitForTest { get; set; }
     internal Action<string>? AfterCommitForTest { get; set; }
-    /// <summary>Invoked when the writer enters terminal failure so the host can initiate clean shutdown.</summary>
-    internal Action<Exception>? TerminalFault { get; init; }
     /// <summary>Runs on this thread right after COMMIT with the role parts the plan declares (snapshot invalidation).</summary>
     internal Action<IReadOnlyList<RoleRevisionKey>>? RoleWritesCommitted { get; set; }
     internal bool StopRequested { get { lock (_gate) return _stopping; } }
@@ -151,7 +154,7 @@ public sealed partial class DbWriter : IDisposable
                 ? "NORMAL" : "FULL";
             using (var full = db.CreateCommand())
             {
-                full.CommandText = $"PRAGMA synchronous={syncMode}; PRAGMA cache_size=-{CacheMegabytes * 1024}; PRAGMA temp_store=MEMORY;";
+                full.CommandText = $"PRAGMA synchronous={syncMode}; PRAGMA cache_size=-{_startup.CacheMegabytes * 1024}; PRAGMA temp_store=MEMORY;";
                 full.ExecuteNonQuery();
             }
             _metrics.WriterThread(Environment.CurrentManagedThreadId);
@@ -187,7 +190,7 @@ public sealed partial class DbWriter : IDisposable
                 _durableJobs = _durableBytes = _lazyJobs = _lazyBytes = 0;
             }
             LogDroppedTerminalWork(droppedDurable, droppedLazy);
-            if (TerminalFault is { } onTerminal)
+            if (_startup.TerminalFault is { } onTerminal)
             {
                 try { onTerminal(error); }
                 catch (Exception callbackError) { if (_log != null) LogTerminalFaultCallbackFailed(_log, callbackError); }
@@ -247,7 +250,7 @@ public sealed partial class DbWriter : IDisposable
         public readonly Job Job = job;
         public object? Result;
         public Exception? Error;
-        public bool ReplayValidated, Executed;
+        public bool ReplayValidated, Executed, RanStatements;
         public List<WrittenCache>? AfterJob;
     }
 
@@ -298,7 +301,10 @@ public sealed partial class DbWriter : IDisposable
         // (RoleSnapshots.EndSave) must already count a later job of the group that wrote the same part.
         if (groupError == null)
             foreach (var pending in group)
+            {
                 if (pending.Error == null && pending.Job.Plan.RoleWrites.Count != 0) InvalidateCommitted(pending.Job.Plan);
+                if (pending.Error == null && pending.RanStatements) _ranStatements.AddOrUpdate(pending.Job.Plan, Ran);
+            }
         foreach (var pending in group) Finish(db, pending, groupError);
         if (groupError != null && (commitFailed || IsTerminalStorageError(groupError)))
         {
@@ -396,6 +402,7 @@ public sealed partial class DbWriter : IDisposable
             tx.Save(savepoint);
             open = true;
             // An economy envelope replays its own receipt; other owned operations replay the generic one.
+            pending.RanStatements = false;
             bool replay = plan.TryReplay(db, tx, out pending.Result);
             pending.ReplayValidated = true;
             if (!replay
@@ -404,6 +411,7 @@ public sealed partial class DbWriter : IDisposable
             {
                 var deltaRevisions = RevisionStore.Check(db, tx, plan);
                 pending.Result = plan.Execute(db, tx);
+                pending.RanStatements = true;
                 RevisionStore.Bump(db, tx, plan, pending.Result, deltaRevisions);
                 if (plan.OperationId != null && !plan.OwnsOperationReceipt)
                     OperationReceipts.Save(db, tx, plan, pending.Result);
@@ -446,7 +454,7 @@ public sealed partial class DbWriter : IDisposable
             {
                 try
                 {
-                    if (job.Plan.OperationId != null) AfterCommitForTest?.Invoke(job.Plan.Label);
+                    AfterCommitForTest?.Invoke(job.Plan.Label); // every committed job: tests pick theirs by label
                     success = true;
                     job.Plan.AfterCommit();
                 }

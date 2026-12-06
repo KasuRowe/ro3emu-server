@@ -20,32 +20,51 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
     private object?[] _slots = [];
 
     internal TimeProvider Clock { get; } = clock ?? TimeProvider.System;
+    /// <summary>Stage C3: the role's field kills applied in memory and not yet written (FieldGainsService).</summary>
+    internal FieldGainsJournal? FieldGains { get; set; }
+    /// <summary>The owner operation that holds <see cref="StateLock"/> through CharacterService.LockAsync (0: none known).</summary>
+    internal long StateLockOperation { get; set; }
     internal long NowMs => Clock.GetUtcNow().ToUnixTimeMilliseconds();
     internal long NowSec => Clock.GetUtcNow().ToUnixTimeSeconds();
     internal DateTime UtcNow => Clock.GetUtcNow().UtcDateTime;
 
-    /// <summary>Gets the service-owned state attached to this session for <paramref name="slot"/>, or null.</summary>
-    public T? GetSlot<T>(SessionSlot<T> slot) where T : class =>
-        (uint)slot.Index < (uint)_slots.Length ? (T?)_slots[slot.Index] : null;
+    /// <summary>
+    /// Gets the service-owned state attached to this session for <paramref name="slot"/>, or null. A slot holds state of
+    /// the loop that owns the session (stage E1 counts each access, <see cref="LoopShards"/>).
+    /// </summary>
+    public T? GetSlot<T>(SessionSlot<T> slot) where T : class
+    {
+        Shards?.Touch(this, "slot");
+        var slots = _slots;
+        return (uint)slot.Index < (uint)slots.Length ? (T?)slots[slot.Index] : null;
+    }
 
     /// <summary>Gets or creates the service-owned state attached to this session for <paramref name="slot"/>.</summary>
     public T GetOrCreateSlot<T>(SessionSlot<T> slot) where T : class, new()
     {
-        if ((uint)slot.Index < (uint)_slots.Length && _slots[slot.Index] is T existing) return existing;
+        Shards?.Touch(this, "slot");
+        var slots = _slots;
+        if ((uint)slot.Index < (uint)slots.Length && slots[slot.Index] is T existing) return existing;
         var created = new T();
-        SetSlot(slot, created);
+        WriteSlot(slot.Index, created);
         return created;
     }
 
     /// <summary>Attaches or clears service-owned state on this session for <paramref name="slot"/>.</summary>
     public void SetSlot<T>(SessionSlot<T> slot, T? value) where T : class
     {
-        if (slot.Index >= _slots.Length)
+        Shards?.Touch(this, "slot");
+        WriteSlot(slot.Index, value);
+    }
+
+    private void WriteSlot(int index, object? value)
+    {
+        if (index >= _slots.Length)
         {
             if (value == null) return;
-            Array.Resize(ref _slots, Math.Max(slot.Index + 1, _slots.Length == 0 ? 8 : _slots.Length * 2));
+            Array.Resize(ref _slots, Math.Max(index + 1, _slots.Length == 0 ? 8 : _slots.Length * 2));
         }
-        _slots[slot.Index] = value;
+        _slots[index] = value;
     }
 
     /// <summary>The current game transport. A silent reconnect (ReconnectService) swaps it on the loop; frames and
@@ -107,6 +126,8 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
         }
     }
     public Ownership.OwnerRegistry? Owners { get; internal set; }
+    /// <summary>Stage E1 accounting (<see cref="LoopShards"/>); null while it is off.</summary>
+    internal LoopShards? Shards { get; set; }
     public Ownership.RoleOwner? Owner { get; internal set; }
     public Ownership.AttachmentLease? Attachment { get; internal set; }
     // Cleanup may run after a selection bound a role but before its per-role loaders finished.
@@ -116,6 +137,7 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
     internal void ClearRoleLoadState()
     {
         RolePositionReady = false;
+        Combat.RegenSlot = long.MinValue;
         GuildOnlinePublished = false;
         Progress = null;
         Guild = null; Tasks = null;
@@ -193,9 +215,26 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
     public bool Dead { get; set; }
     /// <summary>One process run and dead-to-alive cycle identify retries of the same paid revival.</summary>
     internal string? ReviveDeathSource { get; set; }
+    /// <summary>The death publication and revive claim reservations (created with the session, never replaced, so its
+    /// lock is the same for every caller on any thread).</summary>
+    internal PlayerRevival Revival { get; } = new();
 
-    /// <summary>The running auto-attack (CombatService).</summary>
-    public AttackLoop? Attack { get; set; }
+    /// <summary>The running auto-attack (CombatService). Its target lists this session in MonsterUnit.Attackers, so a kill
+    /// ends the loops aimed at it without scanning every session (SessionRegistry.AttackersOf).</summary>
+    public AttackLoop? Attack
+    {
+        get => _attack;
+        set
+        {
+            if (!ReferenceEquals(_attack?.Target, value?.Target))
+            {
+                _attack?.Target.Attackers.Remove(this);
+                value?.Target.Attackers.Add(this);
+            }
+            _attack = value;
+        }
+    }
+    private AttackLoop? _attack;
 
     /// <summary>Authoritative cast generation; delayed effects cannot outlive an interrupted/replaced cast.</summary>
     public ActiveSkillCast? SkillCast { get; set; }
@@ -220,6 +259,21 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
     /// <summary>CharacterService.Stats' memo and the loop work item a combat path allowed it in.</summary>
     internal object? StatsMemo { get; set; }
     internal long StatsReuseSerial { get; set; } = -1;
+
+    /// <summary>CharacterStatsService's base layer (gear, cards, echoes, base providers), kept across buff changes.</summary>
+    internal object? StatsBaseMemo { get; set; }
+
+    /// <summary>The last outer build's base layer: when it was built, and whether it was reused (the whole-sheet memo keeps
+    /// the earlier time, so a sheet never outlives its layer's three seconds).</summary>
+    internal long StatsBaseBuiltMs { get; set; }
+    internal bool StatsBaseReused { get; set; }
+
+    /// <summary>Drops both stats memos: state the build reads changed in place, without a new object to tell it.</summary>
+    internal void DropStatsMemo()
+    {
+        StatsMemo = null;
+        StatsBaseMemo = null;
+    }
 
     /// <summary>Stat builds in progress on this session (a totem's HP condition builds once more for MaxHP).</summary>
     internal int StatsBuildDepth { get; set; }
@@ -385,6 +439,7 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
         var writer = new MessagePackWriter(buffer);
         foreach (var arg in args) MessagePackSerializer.Serialize(arg?.GetType() ?? typeof(object), ref writer, arg);
         writer.Flush();
+        Shards?.Touch(this, "send");
         traffic?.Rpc(Account, "s2c-rpc", method, () => string.Join(", ", args.Select(a => a?.ToString() ?? "nil")));
         return Channel.SendAsync(GameGateServer.EntityMessageOut, new EntityMessage
         {
@@ -399,9 +454,9 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
     public Task SendGameAsync(uint msgId, IMessage body)
     {
         if (!CanPresent()) return Task.CompletedTask;
-        var bytes = body.ToByteArray();
-        traffic?.ServerToClient(Account, msgId, body.Descriptor, bytes);
-        return SendGameBytesAsync(msgId, bytes);
+        var frame = EntityFrame.Build(msgId, body, out int bodyLength);
+        traffic?.ServerToClient(Account, msgId, body.Descriptor, EntityFrame.Body(frame, bodyLength));
+        return SendEntityFrameAsync(msgId, frame, bodyLength);
     }
 
     /// <summary>A message serialized once for many recipients (AOI broadcasts).</summary>
@@ -414,9 +469,10 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
             DeferPrepared(notices, prepared);
             return Task.CompletedTask;
         }
-        traffic?.ServerToClient(Account, prepared.MsgId, prepared.Type, prepared.Body);
+        Shards?.Touch(this, "send");
+        traffic?.ServerToClient(Account, prepared.MsgId, prepared.Type, prepared.BodyMemory);
         Diagnostics.MessageCoverage.Outbound(prepared.MsgId);
-        using var measurement = Channel.Metrics?.Outgoing(prepared.MsgId, prepared.Body.Length);
+        using var measurement = Channel.Metrics?.Outgoing(prepared.MsgId, prepared.BodyLength);
         return Channel.SendFrameAsync(prepared.Frame);
     }
 
@@ -429,24 +485,27 @@ public sealed class GameSession(IGameChannel channel, TrafficLog traffic, TimePr
     {
         if (!CanPresent()) return Task.CompletedTask;
         traffic?.ServerToClientRaw(Account, msgId, body.Length);
-        return SendGameBytesAsync(msgId, body);
+        return SendEntityFrameAsync(msgId, EntityFrame.Build(msgId, body), body.Length);
     }
 
-    private Task SendGameBytesAsync(uint msgId, byte[] bytes)
+    /// <summary>A built game message frame (<see cref="EntityFrame"/>), fixed before a deferred send.</summary>
+    private Task SendEntityFrameAsync(uint msgId, byte[] frame, int bodyLength)
     {
         if (!CanPresent()) return Task.CompletedTask;
         if (Owners?.Current?.Notices is { } notices)
         {
-            notices.Add(this, () => SendGameBytesAsync(msgId, bytes));
+            DeferEntityFrame(notices, msgId, frame, bodyLength);
             return Task.CompletedTask;
         }
+        Shards?.Touch(this, "send");
         Diagnostics.MessageCoverage.Outbound(msgId);
-        using var measurement = Channel.Metrics?.Outgoing(msgId, bytes.Length);
-        var parameters = new byte[4 + bytes.Length];
-        BitConverter.TryWriteBytes(parameters, msgId);
-        bytes.CopyTo(parameters, 4);
-        return Channel.SendAsync(GameGateServer.EntityMessageOut, new EntityMessage { Parameters = ByteString.CopyFrom(parameters) });
+        using var measurement = Channel.Metrics?.Outgoing(msgId, bodyLength);
+        return Channel.SendFrameAsync(frame);
     }
+
+    // As DeferPrepared: the closure lives here so that the common path does not allocate it on every send.
+    private void DeferEntityFrame(Ownership.OwnerNotices notices, uint msgId, byte[] frame, int bodyLength) =>
+        notices.Add(this, () => SendEntityFrameAsync(msgId, frame, bodyLength));
 
     /// <summary>Creates the client-side entity ("ClientAccount" before role select, "ClientAvatar" after).</summary>
     public Task CreateChannelEntityAsync(string type, string entityId, long channelId, byte[]? reconnectInfo = null)

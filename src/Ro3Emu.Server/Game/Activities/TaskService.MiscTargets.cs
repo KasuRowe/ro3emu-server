@@ -31,7 +31,8 @@ namespace Ro3Emu.Server.Game;
 /// <item>318001 [n] "Claim ${1} Map Rewards" / 318002 [n] "Claim ${1} Area Rewards" / 318003 CheckMapReceiveAward
 /// [AreaConcurMapConfig id] "Claim ${1}'s Map Reward" (R 1, GetAreaMapDes): the claimed map awards
 /// (DBAreaConcurInfo.mapInfo isClaimedAward) / the claimed area stages / that map's award. 83621, the map award claim,
-/// has no handler here, so 318001 and 318003 stay at 0.</item>
+/// has no handler here, so 318001 and 318003 stay at 0: no panel of this client sends it (LC_DAL_MonsterCrusade
+/// SendClaimMapAward has no caller), and their quests 201001-201003 wait on pre-task 9999999, which TaskConfig lacks.</item>
 /// <item>309001 [s] "Please wait ${1}s for the quest to complete automatically" (994000): the seconds since the quest
 /// was accepted (TaskInfo.startTime, inferred).</item>
 /// <item>103052 [1] "Please select a main story branch" (102035 "The Road Ahead", _kTrack UI_Sys_Guide_ExperiencePanel):
@@ -59,7 +60,7 @@ public sealed partial class TaskService
     private const int SeasonTaskType = 12;
 
     private Dictionary<long[], long>? _waitTargets;
-    private readonly HashSet<GameSession> _waitQueued = [];
+    private static readonly PostedMark WaitPosted = new();
     private Dictionary<int, long[]>? _eventTasks;
     private ExploreNodeConfig[]? _exploreNodes;
     private Dictionary<long, MultiverseSettlementTask>? _settlementTasks;
@@ -177,14 +178,24 @@ public sealed partial class TaskService
     {
         if (!WaitTargets().TryGetValue(t, out long task) || s.Tasks?.Infos.GetValueOrDefault(task) is not { } info) return -1;
         long waited = Math.Max(0, (_clock.GetUtcNow().ToUnixTimeMilliseconds() - info.StartTime) / 1000);
-        if (info.Status == Running && waited < t[1] && _waitQueued.Add(s))
-            _loop.Schedule(TimeSpan.FromSeconds(t[1] - waited), () =>
-            {
-                _waitQueued.Remove(s);
-                QueueRefresh(s);
-                return Task.CompletedTask;
-            });
+        if (info.Status != Running || waited >= t[1] || s.Role is not { } role || WaitPosted.IsSet(s)) return waited;
+        var due = TimeSpan.FromSeconds(t[1] - waited);
+        // The mark is the role's loop's: read from another loop, the timer is armed there.
+        if (_loop.OffOwnerLoop(s)) _loop.PostRuntimeOn(s, () => { ArmWait(s, role.Id, due); return Task.CompletedTask; }, "quest wait");
+        else ArmWait(s, role.Id, due);
         return waited;
+    }
+
+    /// <summary>One timer per role; it follows the session and survives a career change (a new Role record, same id).</summary>
+    private void ArmWait(GameSession s, long roleId, TimeSpan due)
+    {
+        if (s.Role?.Id != roleId || WaitPosted.TrySet(s) is not { } mark) return;
+        _loop.ScheduleRuntimeOn(s, due, () =>
+        {
+            mark.Value = false;
+            if (s.Role?.Id == roleId) QueueRefresh(s);
+            return Task.CompletedTask;
+        }, "quest wait");
     }
 
     /// <summary>Each 309001 target (by reference, as TaskDef holds it) → its quest.</summary>

@@ -96,6 +96,12 @@ public static class ServerHost
                 "Ro3Emu:MeditationRecoveryPercent must be from 100 (the original) to 1000.");
         if (options.PetCampAttributes.Values.SelectMany(entries => entries.Values).Any(value => value is < 0 or > 10000))
             throw new ArgumentOutOfRangeException(nameof(configuration), "Ro3Emu:PetCampAttributes takes 0 to 10000 (1/10000) per attribute.");
+        // Names only: the binder takes any number ("9" for zlib's top level), which ZLibStream would refuse at every key
+        // exchange, and .NET's numbers are not zlib's (0 is Optimal, 2 NoCompression).
+        if (!Enum.IsDefined(options.OutboundCompression) || configuration["Ro3Emu:OutboundCompression"] is { Length: > 0 } level
+            && !Enum.GetNames<System.IO.Compression.CompressionLevel>().Contains(level.Trim(), StringComparer.OrdinalIgnoreCase))
+            throw new ArgumentOutOfRangeException(nameof(configuration), options.OutboundCompression,
+                "Ro3Emu:OutboundCompression must be Fastest, Optimal, SmallestSize or NoCompression.");
         if (options.ShutdownDrainSeconds is < 5 or > 3600)
             throw new ArgumentOutOfRangeException(nameof(configuration), options.ShutdownDrainSeconds,
                 "Ro3Emu:ShutdownDrainSeconds must be from 5 to 3600.");
@@ -113,6 +119,8 @@ public static class ServerHost
             throw new ArgumentOutOfRangeException(nameof(configuration), options.SoloWorld.Bots, "Ro3Emu:SoloWorld:Bots must be from 0 to 5000.");
         if (options.SoloWorld.FieldShare is not (>= 0 and <= 1))
             throw new ArgumentOutOfRangeException(nameof(configuration), options.SoloWorld.FieldShare, "Ro3Emu:SoloWorld:FieldShare must be from 0 to 1.");
+        if (options.SoloWorld.FarmMaxLevel is < 0 or > 999)
+            throw new ArgumentOutOfRangeException(nameof(configuration), options.SoloWorld.FarmMaxLevel, "Ro3Emu:SoloWorld:FarmMaxLevel must be from 0 to 999.");
         if (options.ChatCooldowns.Any(c => c.Value is < 0 or > 3600))
             throw new ArgumentOutOfRangeException(nameof(configuration), "Ro3Emu:ChatCooldowns takes 0 to 3600 seconds per channel.");
         // An empty GM list means everyone only on a server that only this machine reaches, and not on a host started

@@ -57,7 +57,6 @@ public sealed partial class TaskService
     internal const int TFactionPoints = 101022, TFactionCrystal = 107102, TRivalKill = 101023;
 
     private TaskDomainService _domains = null!;
-    private TimeSpan _nextPlotRegionScan;
     internal void BindDomains(TaskDomainService domains) => _domains = domains;
 
     public Func<GameSession, int>? FactionCamp { get; set; }
@@ -113,7 +112,7 @@ public sealed partial class TaskService
         this._scene = scene;
         this._clock = clock;
         combat.Killed.Subscribe(OnKillAsync);
-        combat.Dealt.Subscribe((s, m, damage) => { if (damage > 0 && s.Role != null) _participants.GetOrCreateValue(m).Add(s.Role.Id); });
+        combat.Dealt.Subscribe((s, m, damage) => { if (damage > 0 && s.Role != null) (m.TaskParticipants ??= []).Add(s.Role.Id); });
         character.JobChanged.Subscribe(s => { QueueRefresh(s); return Task.CompletedTask; });
         // Level, stat and skill point targets are checked after the change settles (the handlers run inside
         // CharacterService's lock; a delivery grants exp, which takes it again).
@@ -177,7 +176,12 @@ public sealed partial class TaskService
         var saved = _roles.LoadTasks(role.Id);
         session.Tasks = saved != null ? DBTaskInfo.Parser.ParseFrom(saved) : new DBTaskInfo();
         session.Activities.TaskRuntime = _roles.LoadTaskRuntime(role.Id) is { } runtime ? JsonSerializer.Deserialize<TaskRuntimeState>(runtime) ?? new() : new();
-        if (saved == null) Start(session);
+        if (session.GetSlot(ResumeSlot) != null)
+        {
+            session.SetSlot(ResumeSlot, null);
+            ResumeForLevel(session);
+        }
+        else if (saved == null) Start(session);
         // Drop ids the client cannot decode (an unknown id breaks the update it is in).
         foreach (var id in session.Tasks.Infos.Keys.Where(id => !_defs!.ContainsKey(id)).ToList()) session.Tasks.Infos.Remove(id);
         foreach (var id in session.Tasks.CompleteTaskNum.Keys.Where(id => !_defs!.ContainsKey(id)).ToList()) session.Tasks.CompleteTaskNum.Remove(id);
@@ -192,7 +196,7 @@ public sealed partial class TaskService
         EvaluatePassive(session);
         // The full sync needs non-empty maps (they decode as nil otherwise and AllTaskInfo stays unset).
         if (session.Tasks.CompleteTaskNum.Count == 0) session.Tasks.CompleteTaskNum[FirstTask] = 0;
-        Save(session);
+        await SaveAsync(session);
         if (!session.Profile.DeferTaskSync) await SyncTasksAsync(session);
         // Deliveries found at login (e.g. a level target already met) are handled like any other change.
         await SettleAsync(session);
@@ -222,6 +226,61 @@ public sealed partial class TaskService
         }
         _log.LogInformation("{Name} predates quests: main story resumes at {Task}", session.Role!.Name, stop);
     }
+
+    /// <summary>Marks a bot given a history at this login (BotSeeder, before <see cref="LoginAsync"/>): its quests resume there.</summary>
+    private static readonly SessionSlot<object> ResumeSlot = new(clearOnRoleReset: true);
+
+    internal static void ResumeAtLogin(GameSession session) => session.SetSlot(ResumeSlot, new object());
+
+    /// <summary>
+    /// A solo world's bot given a history (Game/Bots/BotSeeder): the main story (the type 1 tasks and the type 18 NPC
+    /// deliveries between them, 10101010 to 10108262) delivered as far as its level, job and rank reach, without rewards as
+    /// <see cref="Start"/>'s resume; the first task it cannot have done is accepted. A task's gate is its _iCondition and
+    /// its base level, job change, skill point and job rank targets (101002, 104005, 104012, 101019). (inferred) Dungeon
+    /// and dialogue targets count as done: a player at that level has passed them. Tasks that follow, are done and give
+    /// nothing are settled in memory (no award transaction, no delivery hook feeding the pass), with one save.
+    /// </summary>
+    private void ResumeForLevel(GameSession session)
+    {
+        if (session.Tasks == null || session.Progress is not { } p || !Defs().ContainsKey(FirstTask)) return;
+        int rank = Data.Config.JobConfig.Get(_data, p.Career) is { } job ? (int)Math.Max(1, job.JobRank) : 1;
+        int delivered = 0;
+        for (long id = FirstTask; id != 0 && Reached(session, Defs()[id], p.Level, rank);)
+        {
+            session.Tasks.Infos[id] = NewInfo(id, Delivered);
+            session.Tasks.CompleteTaskNum[id] = 1;
+            delivered++;
+            id = _children!.GetValueOrDefault(id)?.FirstOrDefault(c => _defs![c].Type is 1 or 18) ?? 0;
+        }
+        for (int round = 0, settled; round < 64 && (settled = SettleSilently(session)) > 0; round++) delivered += settled;
+        TaskResumeLog.Resumed(_log, session.Role?.Name ?? "", p.Level, rank, delivered);
+    }
+
+    /// <summary>One pass: tasks that follow, are done and give nothing are delivered in memory; how many.</summary>
+    private int SettleSilently(GameSession session)
+    {
+        AcceptReady(session);
+        EvaluatePassive(session);
+        int settled = 0;
+        foreach (var info in session.Tasks!.Infos.Values.Where(i => i.Status is Running or Finished).ToList())
+        {
+            var def = Defs()[info.TaskId];
+            if (def.Exp != 0 || def.Award != 0 || !(def.Deliver == ReceiveAuto || DeliversItself(def)) || !Complete(session, def, info)) continue;
+            info.Status = Delivered;
+            session.Tasks.CompleteTaskNum[def.Id] = session.Tasks.CompleteTaskNum.GetValueOrDefault(def.Id) + 1;
+            settled++;
+        }
+        return settled;
+    }
+
+    private bool Reached(GameSession session, TaskDef def, int level, int rank) =>
+        (def.Condition == 0 || _functions.ConditionMet(session, def.Condition)) && def.Targets.All(t => t.Length < 2 || t[0] switch
+        {
+            TBaseLevel => level >= t[1],
+            TJobChange or TSkillPoints => rank >= 2,
+            TJobRank => rank >= t[1],
+            _ => true,
+        });
 
     // ---- client events ----
 
@@ -345,15 +404,14 @@ public sealed partial class TaskService
     internal async Task EnsureDailyTrackingCoreAsync(GameSession session, IEnumerable<long> ids)
     {
         if (session.Tasks == null) return;
-        bool changed = false;
-        foreach (long id in ids)
-        {
-            if (!Defs().TryGetValue(id, out var def) || Active(session, id) || !Ready(session, def)) continue;
-            Accept(session, id);
-            changed = true;
-        }
-        if (AcceptFactionTasks(session) > 0) changed = true; // a new game day (TaskService.FactionQuest.cs)
-        if (changed) await FlushAsync(session);
+        // During the role's selection the quest blobs are staged and committed with the login: the plain save stages them.
+        if (session.Role is not { } role || _roles.IsLoginStaging(role.Id))
+        { if (_domains.AcceptTracking(session, ids)) await FlushAsync(session); return; }
+        // At 05:00 every online role accepts its new day's quests at once: on copies, stored without the loop waiting on
+        // SQLite, and only then the session's quests (DetachedTaskBook).
+        if (DetachedTaskBook.Change(session, () => _domains.AcceptTracking(session, ids)) is not { } book) return;
+        await _roles.SaveTaskBookAsync(role.Id, book.Tasks.ToByteArray(), JsonSerializer.SerializeToUtf8Bytes(book.Runtime));
+        if (ReferenceEquals(session.Role, role) && book.Install(session)) await FlushAsync(session, saved: true);
     }
 
     /// <summary>Assigns one configured chain root through ordinary 5027 ownership.</summary>
@@ -379,6 +437,7 @@ public sealed partial class TaskService
         if (BeforeProgress is { } before) await before(session);
         bool ok = session.Tasks?.Infos.TryGetValue(req.Id, out var info) == true;
         if (ok) session.Tasks!.Infos[req.Id].Follow = req.Follow;
+        if (ok) await SaveAsync(session); // committed before the reply; FlushAsync then finds it saved
         await session.SendGameAsync(TaskFollow, new TaskFollowResp { Result = ok ? 0 : session.Tasks == null ? ErrorCodes.Unknown : ErrorCodes.TaskMissing, Id = req.Id, Follow = req.Follow });
         if (ok) await FlushAsync(session);
     }
@@ -401,6 +460,7 @@ public sealed partial class TaskService
         bool ok = result == 0;
         if (ok) Accept(session, req.Id);
         _log.LogInformation("{Name} accepts task {Task}: {Result}", session.Role?.Name, req.Id, ok ? "ok" : "refused");
+        if (ok) await SaveAsync(session);
         await session.SendGameAsync(TaskAccept, new TaskAcceptResp { Result = result, Id = req.Id, NpcId = req.NpcId });
         if (ok) await SettleAsync(session);
     }
@@ -449,6 +509,7 @@ public sealed partial class TaskService
             : GameData.Int(row, "_iIfGiveUp") != 1 ? ErrorCodes.TaskNoGiveUp : 0;
         bool ok = result == 0;
         if (ok) session.Tasks!.Infos.Remove(req.Id);
+        if (ok) await SaveAsync(session);
         await session.SendGameAsync(TaskGiveUp, new TaskGiveUpResp { Result = result, Id = req.Id });
         if (ok) await FlushAsync(session);
     }
@@ -625,14 +686,16 @@ public sealed partial class TaskService
     }
 
     /// <param name="fanOut">Also the datasets that read quest states (Growth Class, daily tracking, talents, functions).</param>
-    internal async Task FlushAsync(GameSession session, bool settled = false, bool fanOut = true)
+    internal async Task FlushAsync(GameSession session, bool settled = false, bool fanOut = true, bool saved = false)
     {
         // Quests change in place (accept, give up, settle) and talent and function conditions read them
         // (FunctionService CondQuestDone, CondRoleHasTask): no combat path may reuse a sheet built before.
-        if (fanOut) session.StatsMemo = null;
-        if (settled && _roles.HasTaskFollowup(session.Role!.Id))
+        if (fanOut) session.DropStatsMemo();
+        if (saved) { /* the caller committed the quests (EnsureDailyTrackingCoreAsync): sync and fan out only */ }
+        else if (settled && _roles.HasTaskFollowup(session.Role!.Id))
             await _roles.SaveSettledTasksAsync(session.Role.Id, session.Tasks!.ToByteArray(), JsonSerializer.SerializeToUtf8Bytes(session.Activities.TaskRuntime));
-        else Save(session);
+        else await SaveAsync(session);
+        if (fanOut) session.DropStatsMemo(); // again: one built while the write was pending (a failed write leaves memory ahead)
         if (!session.Profile.DeferTaskSync)
         {
             await SyncTasksAsync(session);
@@ -814,50 +877,12 @@ public sealed partial class TaskService
         return true;
     }
 
-    /// <summary>Persists non-reward progress. Deliveries use the atomic award boundary instead; its SQL check
-    /// compares the stored quests (CharacterService.StageAwardGrants), so a skipped derived change is safe there.</summary>
-    private void Save(GameSession session)
-    {
-        if (session.Role is { } role && session.Tasks != null)
-        {
-            byte[] tasks = session.Tasks.ToByteArray();
-            if (!OnlyDerivedProgressChanged(session, role.Id, tasks)) _roles.SaveTasks(role.Id, tasks);
-            _roles.SaveTaskRuntime(role.Id, JsonSerializer.SerializeToUtf8Bytes(session.Activities.TaskRuntime));
-        }
-    }
-
-    /// <summary>
-    /// Targets that <see cref="EvaluatePassive"/> reads from the role's own state, and the Running/Finished status
-    /// that follows from them, are not progress of their own: every login evaluates them again before the first
-    /// sync. When they are the only difference from the stored quests, nothing is written. A minute of Bonus Time
-    /// (106901) otherwise rewrote the quest blob on the loop at the next kill's settlement (#484). Server-side
-    /// persistence of these values is not observable in the client (inferred). Only stored bytes known without a
-    /// SQL read are compared; otherwise the save writes as before.
-    /// </summary>
-    private bool OnlyDerivedProgressChanged(GameSession session, long role, byte[] tasks)
-    {
-        if (!_roles.TryKnownTasks(role, out var stored) || stored == null || stored.AsSpan().SequenceEqual(tasks)) return false;
-        var before = DBTaskInfo.Parser.ParseFrom(stored);
-        var after = DBTaskInfo.Parser.ParseFrom(tasks);
-        WithoutDerivedProgress(session, before);
-        WithoutDerivedProgress(session, after);
-        return before.Equals(after);
-    }
-
-    private void WithoutDerivedProgress(GameSession session, DBTaskInfo tasks)
-    {
-        foreach (var info in tasks.Infos.Values.Where(i => i.Status is Running or Finished))
-        {
-            info.Status = Running;
-            if (!Defs().TryGetValue(info.TaskId, out var def)) continue;
-            for (int i = 0; i < def.Targets.Length && i < info.CompleteNum.Count; i++)
-                if (Derived(session, def, def.Targets[i])) info.CompleteNum[i] = 0;
-        }
-    }
+    private TaskBookSaves? _saves;
+    private Task SaveAsync(GameSession session) => (_saves ??= new(this, _roles)).SaveAsync(session);
 
     /// <summary>The targets <see cref="EvaluatePassive"/> overwrites. A value it keeps (a system not loaded
     /// yet returns -1) is stored progress and compared exactly.</summary>
-    private bool Derived(GameSession session, TaskDef def, long[] t) =>
+    internal bool Derived(GameSession session, TaskDef def, long[] t) =>
         !Supported(t) || TavernStay(session, def, t) >= 0 || PassiveValue(session, t) >= 0;
 
     internal Dictionary<long, TaskDef> Defs()
@@ -904,7 +929,12 @@ public sealed partial class TaskService
     public void OnDungeonRun(GameSession s, long scene, long instance, int step) => _domains.OnDungeonRun(s, scene, instance, step);
     internal IEnumerable<TaskInfo> DungeonRunTasks(GameSession s) => _domains.DungeonRunTasks(s);
     internal long[] DungeonTaskChain(long scene) => _domains.DungeonTaskChain(scene);
-    internal Task ScanPlotRegionsAsync() => _domains.ScanPlotRegionsAsync();
+    /// <summary>One scan over every online role (tests; the ticker scans each loop's own sessions).</summary>
+    internal Task ScanPlotRegionsAsync()
+    {
+        _domains.ScanPlotRegions([.. _sessions.All().Where(s => s.Role != null)]);
+        return Task.CompletedTask;
+    }
     private int AcceptActivityTasks(GameSession session) => _domains.AcceptActivityTasks(session);
     private bool ActivityClaim(GameSession session, TaskDef def) => _domains.ActivityClaim(session, def);
     private void CountLogin(GameSession session) => _domains.CountLogin(session);
@@ -937,15 +967,12 @@ public sealed partial class TaskService
     private static bool TimedBattleTarget(long[] target, int matchEntry) => TaskDomainService.TimedBattleTarget(target, matchEntry);
     public Task OnDraculaWeddingAsync(GameSession session) => _domains.OnDraculaWeddingAsync(session);
 
-    private sealed class PlotRegionTicker(TaskService owner) : IGameTicker
+    private sealed class PlotRegionTicker(TaskService owner) : IShardTicker
     {
-        private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2);
+        public TimeSpan Interval { get; } = TimeSpan.FromSeconds(2);
 
-        public void Tick(GameTime time)
-        {
-            if (time.Now < owner._nextPlotRegionScan) return;
-            owner._nextPlotRegionScan = time.Now + Interval;
-            owner._loop.Post(owner.ScanPlotRegionsAsync);
-        }
+        public void Tick(GameTime time) => owner._loop.TickShards(this, time);
+
+        public void Tick(GameTime time, ShardView shard) => owner._domains.ScanPlotRegions(shard.Sessions);
     }
 }

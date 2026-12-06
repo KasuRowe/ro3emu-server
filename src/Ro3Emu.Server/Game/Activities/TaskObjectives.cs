@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Google.Protobuf;
 using Romsg;
@@ -168,14 +167,27 @@ public sealed partial class TaskService
     // stand-in, [106010,5], an event counter (TaskService.GuildEvents). Other quests with it stay without a producer.
     internal const int TBarroomActTime = 106010;
 
-    private readonly ConditionalWeakTable<MonsterUnit, HashSet<long>> _participants = [];
-    private readonly HashSet<GameSession> _refreshQueued = [];
+    private static readonly PostedMark RefreshPosted = new();
 
+    /// <summary>Re-reads the role's quest targets once the queued work runs; several marks before it make one refresh.
+    /// Hooks fire on any loop (a guild war settles on the world's): the mark is set on the role's own loop.</summary>
     internal void QueueRefresh(GameSession session)
     {
-        if (session.Tasks == null || !_refreshQueued.Add(session)) return;
-        _loop.PostOwned(session, async () => { _refreshQueued.Remove(session); await RefreshAsync(session); },
-            discarded: () => _refreshQueued.Remove(session));
+        // A refresh already queued reads everything this one would.
+        if (session.Tasks == null || RefreshPosted.IsSet(session) || session.Role is not { } role) return;
+        if (_loop.OffOwnerLoop(session))
+        {
+            // By id: a career change in between replaces the Role record of the same character.
+            _loop.PostRuntimeOn(session, () =>
+            {
+                if (session.Role?.Id == role.Id) QueueRefresh(session);
+                return Task.CompletedTask;
+            }, "quest refresh");
+            return;
+        }
+        if (RefreshPosted.TrySet(session) is not { } mark) return;
+        _loop.PostOwned(session, async () => { mark.Value = false; await RefreshAsync(session); },
+            discarded: () => mark.Value = false);
     }
 
     /// <summary>
@@ -416,7 +428,7 @@ public sealed partial class TaskService
         if (settlement.TaskParticipantIds == null)
         {
             // The killer and every credited role, by role rather than a scan of every session.
-            var credited = _participants.TryGetValue(monster, out var ids) ? ids : [];
+            IEnumerable<long> credited = monster.TaskParticipants ?? [];
             settlement.TaskParticipantIds = [.. credited.Append(killer.Role?.Id ?? 0).Select(_sessions.ByRole)
                 .Where(s => s is { Role: not null, Tasks: not null } && s.WorldScene == monster.WorldScene)
                 .Select(s => s!.Role!.Id).Distinct().Order()];
@@ -520,8 +532,8 @@ public sealed partial class TaskService
 
     private async Task OnKillAsync(GameSession killer, MonsterUnit monster)
     {
-        _participants.TryGetValue(monster, out var credited);
-        _participants.Remove(monster);
+        var credited = monster.TaskParticipants;
+        monster.TaskParticipants = null;
         if (monster.RewardSettlement?.TaskObligationsStaged == true)
         {
             // Like ProgressAsync, only a role whose counts moved settles: the others' task books are unchanged.
@@ -592,6 +604,7 @@ public sealed partial class TaskService
 
     internal static async Task<IDisposable> LockTasksAsync(GameSession s)
     {
+        s.Shards?.Touch(s, "task-lock");
         var role = s.Role;
         var attachment = s.Attachment;
         var owner = s.Owner;

@@ -55,6 +55,8 @@ public interface IAoiSink
 public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> log)
 {
     internal TimeProvider Clock => loop.Time;
+    /// <summary>Stage E1 accounting, handed to each unit added to a map (WorldUnit.Shards).</summary>
+    internal LoopShards? Shards => loop.Shards;
     internal long NowMs => loop.NowMs;
     internal void TrackDetached(string name, Func<Task> work) => loop.TrackRuntimeDetached(name, work);
     /// <summary>Map units are the client's world coordinates (spawn 156,192 on a ~300-unit field).</summary>
@@ -111,6 +113,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
 
     public async Task AddUnitAsync(WorldUnit unit)
     {
+        loop.Shards?.TouchMap(unit.WorldScene, "world");
         var entered = new List<GameSession>();
         await unit.PresentationGate.WaitAsync();
         try
@@ -141,6 +144,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// </summary>
     public async Task ShowFromAfarAsync(WorldUnit unit)
     {
+        loop.Shards?.TouchMap(unit.WorldScene, "world");
         var entered = new List<GameSession>();
         await unit.PresentationGate.WaitAsync();
         try
@@ -165,6 +169,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
 
     public async Task RemoveUnitAsync(WorldUnit unit)
     {
+        loop.Shards?.TouchMap(unit.WorldScene, "world");
         await unit.PresentationGate.WaitAsync();
         try
         {
@@ -189,7 +194,11 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// </summary>
     public async Task MoveUnitAsync(WorldUnit unit, MovementChangeNtf movement, GameSession? except = null)
     {
+        loop.Shards?.TouchMap(unit.WorldScene, "world");
         var entered = new List<GameSession>();
+        // The spatial index follows the new position at once: area hits look units up by cell (MapInstance.Near) and must
+        // not miss one whose presentation is still waiting for the gate below.
+        if (!unit.Removed && _maps.TryGetValue(unit.WorldScene, out var current)) current.Moved(unit); // never creates a map
         await unit.PresentationGate.WaitAsync();
         try
         {
@@ -310,6 +319,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>The session's player is now in its scene (after ENTITYSELF).</summary>
     public async Task JoinAsync(GameSession session, Func<bool>? current = null)
     {
+        TouchMap(session);
         var entered = new List<WorldUnit>();
         var hold = await HoldAsync(session, joining: true);
         try { if (current?.Invoke() != false) await JoinCoreAsync(session, entered); }
@@ -396,6 +406,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>Replace the deployed actor without spawning before the owner enters the world.</summary>
     public async Task SetPetAsync(GameSession owner, PetFollowerActor? next)
     {
+        TouchMap(owner);
         var hold = await HoldAsync(owner);
         try { await SetPetCoreAsync(owner, next); }
         finally { hold.Release(); }
@@ -453,6 +464,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
 
     public async Task MoveAsync(GameSession session, WalkReq walk, bool forceTeleport = false, MovementChangeNtf? movement = null)
     {
+        TouchMap(session);
         var entered = new List<WorldUnit>();
         var hold = await HoldAsync(session);
         try { await MoveCoreAsync(hold.Dispatch, session, walk, forceTeleport, movement, entered); }
@@ -543,6 +555,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
 
     public async Task TurnAsync(GameSession session, float face)
     {
+        TouchMap(session);
         var hold = await HoldAsync(session);
         try { await TurnCoreAsync(session, face); }
         finally { hold.Release(); }
@@ -568,6 +581,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// <summary>The player left the scene (disconnect, logout, role switch, map change).</summary>
     public async Task LeaveAsync(GameSession session, Func<bool>? current = null)
     {
+        TouchMap(session);
         var hold = await HoldAsync(session);
         try { if (current?.Invoke() != false) await LeaveCoreAsync(session); }
         finally { hold.Release(); }
@@ -657,15 +671,26 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
     /// </summary>
     internal async Task<int> RebalanceAsync(Func<GameSession, bool> include)
     {
-        long[] scenes;
-        lock (_sync) scenes = [.. _grids.Keys.Order()];
+        // One pass over the players finds the viewers with a full view, by map; only those maps are held. Holding every
+        // map and walking every player for each one cost maps x players per tick (13x the time for 5x the players).
+        var candidates = new SortedDictionary<long, List<GameSession>>();
+        lock (_sync)
+            foreach (var (viewer, cell) in _cells)
+                if (Overfull(viewer, include))
+                {
+                    if (!candidates.TryGetValue(cell.Scene, out var viewers)) candidates[cell.Scene] = viewers = [];
+                    viewers.Add(viewer);
+                }
         int total = 0;
-        foreach (long scene in scenes) total += await RebalanceSceneAsync(scene, include);
+        foreach (var (scene, viewers) in candidates) total += await RebalanceSceneAsync(scene, viewers, include);
         return total;
     }
 
+    private static bool Overfull(GameSession viewer, Func<GameSession, bool> include) =>
+        viewer.ReceivesMessages && viewer.Visible.Count >= viewer.ViewLimit && include(viewer);
+
     /// <summary>One map's pass, under that map's dispatch only.</summary>
-    private async Task<int> RebalanceSceneAsync(long scene, Func<GameSession, bool> include)
+    private async Task<int> RebalanceSceneAsync(long scene, List<GameSession> viewers, Func<GameSession, bool> include)
     {
         var hold = await HoldSceneAsync(scene);
         try
@@ -673,11 +698,10 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
             List<(GameSession Viewer, GameSession Out, GameSession In)> swaps = [];
             lock (_sync)
             {
-                foreach (var (viewer, cell) in _cells)
-                {
-                    if (cell.Scene != scene || !viewer.ReceivesMessages || viewer.Visible.Count < viewer.ViewLimit || !include(viewer)) continue;
-                    RebalanceLocked(viewer, scene, swaps);
-                }
+                // Checked again under the hold: a viewer may have moved or seen others change while it was taken.
+                foreach (var viewer in viewers)
+                    if (_cells.TryGetValue(viewer, out var cell) && cell.Scene == scene && Overfull(viewer, include))
+                        RebalanceLocked(viewer, scene, swaps);
             }
             foreach (var (viewer, gone, came) in swaps)
             {
@@ -741,6 +765,12 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
         TryRemoveInstance(instanceId);
     }
 
+    /// <summary>Stage E1 accounting (LoopShards): work changed the map of this player.</summary>
+    private void TouchMap(GameSession session)
+    {
+        if (loop.Shards is { } shards && session.SceneEntry != 0) shards.TouchMap(session.WorldScene, "world");
+    }
+
     public bool TryRemoveInstance(long instanceId)
     {
         if (instanceId == 0 || _scenes.TryGetValue(instanceId, out var players) && players.Count != 0) return false;
@@ -750,6 +780,7 @@ public sealed partial class World(IAoiSink sink, GameLoop loop, ILogger<World> l
             _maps.Remove(instanceId);
             loop.Remove(map);
         }
+        loop.Shards?.Unplace(instanceId);
         _scenes.Remove(instanceId);
         _grids.Remove(instanceId);
         ForgetDispatch(instanceId);

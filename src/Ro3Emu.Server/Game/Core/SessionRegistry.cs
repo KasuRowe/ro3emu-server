@@ -8,7 +8,7 @@ namespace Ro3Emu.Server.Game;
 /// DisconnectClientInfo (the client shows "logged in elsewhere" style kick), like the original server's replace kick.
 /// </summary>
 public sealed class SessionRegistry(ILogger<SessionRegistry> log, Ownership.OwnerRegistry? owners = null,
-    Ownership.RoleHandover? handover = null)
+    Ownership.RoleHandover? handover = null, LoopShards? shards = null)
 {
     /// <summary>Phonest DisconnectClientReason BE_KICKED; the client then calls onKick and shows its dialog.</summary>
     internal const int ReasonKicked = 21;
@@ -45,6 +45,8 @@ public sealed class SessionRegistry(ILogger<SessionRegistry> log, Ownership.Owne
     {
         owners?.AssertLoop();
         session.Owners = owners;
+        session.Shards = shards is { Enabled: true } ? shards : null;
+        if (session.Shards != null) shards!.Sessions ??= ByRole;
         GameSession? previous;
         lock (_sync)
         {
@@ -156,6 +158,15 @@ public sealed class SessionRegistry(ILogger<SessionRegistry> log, Ownership.Owne
 
     /// <summary>Whether the session is registered, without walking <see cref="All"/>: combat checks this on every hit.</summary>
     public bool Contains(GameSession session) => _members.Contains(session);
+
+    /// <summary>The registered sessions whose auto-attack targets the monster, as a copy (ending a loop changes the set). A
+    /// session that left with its loop still set is dropped from the monster's set here.</summary>
+    public GameSession[] AttackersOf(Maps.MonsterUnit monster)
+    {
+        if (monster.Attackers.Count == 0) return [];
+        monster.Attackers.RemoveWhere(o => !ReferenceEquals(o.Attack?.Target, monster) || !Contains(o));
+        return [.. monster.Attackers];
+    }
 
     /// <summary>Under _sync: replaces both immutable views together.</summary>
     private void Publish()

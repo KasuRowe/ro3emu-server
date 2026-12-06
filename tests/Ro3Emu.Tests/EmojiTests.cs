@@ -303,6 +303,10 @@ public sealed class EmojiTests : IAsyncLifetime
         await bob.SendGameAsync(EmojiService.StopPlay, new EmojiStopPlayReq());
         await State(alice, Id(alice), ObjectState.EObjectStateSmidle);
         await State(alice, Id(bob), ObjectState.EObjectStateSmidle);
+        // Accepting and starting hold only the sender's role, not the realm.
+        var report = System.Text.Json.JsonSerializer.SerializeToNode(
+            await loop.InvokeAsync(() => Task.FromResult(loop.Owners!.Snapshot())))!;
+        Assert.DoesNotContain(report["realmByOrigin"]!.AsObject(), o => o.Key.Contains("dispatcher/82602") || o.Key.Contains("dispatcher/82605"));
     }
 
     [ClientDataFact]
@@ -330,6 +334,32 @@ public sealed class EmojiTests : IAsyncLifetime
         // The invite is gone: a late accept finds nothing.
         await bob.SendGameAsync(EmojiService.Accept, new EmojiInviteAcceptReq { OwnerId = (long)Id(alice), EmojiId = Duo });
         Assert.Equal(3608, (await Next(bob, EmojiService.Accept, EmojiInviteAcceptRsp.Parser)).Result);
+    }
+
+    [ClientDataFact]
+    public async Task AnInviteeWhoLogsOutTellsTheInviter()
+    {
+        await using var alice = await InWorld("Alice");
+        var bob = await InWorld("Bob");
+        await LoadedAsync("Bob");
+        var loop = _app.Services.GetRequiredService<GameLoop>();
+        var registry = _app.Services.GetRequiredService<SessionRegistry>();
+        await loop.InvokeAsync(async () =>
+        {
+            var s = registry.All().Single(x => x.Role?.Name == "Alice");
+            s.Profile.Wardrobe!.AllLightUpAppearances[40050030] = new DBAppearanceInfo { AppearanceId = 40050030 };
+            await _app.Services.GetRequiredService<EmojiService>().LoginAsync(s);
+        });
+        ulong bobId = Id(bob);
+        await alice.SendGameAsync(EmojiService.Invite, new EmojiInviteReq { Uuids = { bobId }, EmojiId = Duo });
+        Assert.Equal(0, (await Next(alice, EmojiService.Invite, EmojiInviteRsp.Parser)).Result);
+        await Next(bob, EmojiService.InviteNtf, EmojiInviteNtf.Parser);
+        // Bob's leave step cancels the invite: Alice learns he is unavailable (3605).
+        await bob.DisposeAsync();
+        var response = await Next(alice, EmojiService.InviteResponseNtf, EmojiInviteResponseNtf.Parser);
+        Assert.False(response.IsAccept);
+        Assert.Equal((long)bobId, response.InviteeId);
+        Assert.Equal(3605, response.ErrorCode);
     }
 
     [ClientDataFact]

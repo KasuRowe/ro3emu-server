@@ -60,13 +60,22 @@ public sealed partial class CharacterInventoryService
             return ErrorCodes.FeatureUnavailable;
         }
         using var ownerScope = await EnterItemUseAsync(session, req);
+        var (result, move) = await UseItemLockedAsync(session, req, reply);
+        if (move != null) await move();
+        return result;
+    }
+
+    /// <summary>The use under the treasure gate and the state lock. A wing's scene change is returned to run after them:
+    /// leaving a field settles Bonus Time, whose quest rewards take the state lock.</summary>
+    private async Task<(int Result, Func<Task>? Move)> UseItemLockedAsync(GameSession session, ItemUseReq req, bool reply)
+    {
         using var activityGate = await LockTreasureUseAsync(session, req);
         using var _ = await LockAsync(session);
         var item = session.Items.FirstOrDefault(i => i.Guid == req.ItemGuid && i.Grid == 0);
         int count = req.ItemCount;
         var row = item != null ? data.Row("ItemConfig", item.Entry) : null;
         long now = session.NowMs;
-        int group = row is { } r0 && r0.TryGetProperty("_kCDGroup", out var g) && g.ValueKind == JsonValueKind.Array && g.GetArrayLength() > 0
+        int group = row is { } r0 && r0.TryGetField("_kCDGroup", out var g) && g.ValueKind == JsonValueKind.Array && g.GetArrayLength() > 0
             ? (int)(GameData.Number(g[0]) ?? 0) : 0;
         int result = count is <= 0 or > 999 ? ErrorCodes.Parameter
             : item == null || EmblemService.IsEmblem(data, item.Entry) || EmblemService.IsReserved(session, item) || TotemService.IsReserved(session, item) ? ErrorCodes.ItemMissing
@@ -85,12 +94,12 @@ public sealed partial class CharacterInventoryService
         if (result != 0)
         {
             if (reply) await session.SendGameAsync(ItemUse, new ItemUseResp { Result = result, ItemGuid = req.ItemGuid });
-            return result;
+            return (result, null);
         }
         int entry = item!.Entry;
         // Cooldowns: ItemConfig._iCD for the item, _kCDGroup [group, shareMs] for its group; absolute end times.
         long itemCd = GameData.Int(row!.Value, "_iCD") is var cd and > 0 ? now + cd : 0;
-        long shareCd = group > 0 && row.Value.TryGetProperty("_kCDGroup", out var g2) && g2.GetArrayLength() > 1 && GameData.Number(g2[1]) is { } share and > 0
+        long shareCd = group > 0 && row.Value.TryGetField("_kCDGroup", out var g2) && g2.GetArrayLength() > 1 && GameData.Number(g2[1]) is { } share and > 0
             ? now + (long)share : 0;
         var stored = session.Profile.BagState.Info.Clone();
         int useTimes = StageUseTimes(stored, row.Value, entry, count);
@@ -135,7 +144,7 @@ public sealed partial class CharacterInventoryService
         if (result != 0)
         {
             if (reply) await session.SendGameAsync(ItemUse, new ItemUseResp { Result = result, ItemGuid = req.ItemGuid });
-            return result;
+            return (result, null);
         }
         if (specialized == null)
         {
@@ -158,11 +167,10 @@ public sealed partial class CharacterInventoryService
             notify.Items.Add(new ItemCDInfo { ItemId = entry, ItemCd = itemCd, ShareCd = shareCd });
             await session.SendGameAsync(ItemsCdNotify, notify);
         }
-        if (specialized == null) await ApplyUseEffectsAsync(session, row.Value, count, req);
-        else await AfterItemActionAsync(session);
+        var move = specialized == null ? await ApplyUseEffectsAsync(session, row.Value, count, req) : TakeItemActionFollowUp(session);
         foreach (var handler in ItemUsed.Handlers) handler(session, entry, count);
         foreach (var handler in StateChanged.Handlers) handler(session);
-        return 0;
+        return (0, move);
     }
 
     private const int ErrItemInCd = 161;
@@ -177,7 +185,7 @@ public sealed partial class CharacterInventoryService
 
     private static bool HandlesCollectionItem(JsonElement row)
     {
-        if (!row.TryGetProperty("_iUseEffect", out var effects) || effects.ValueKind != JsonValueKind.Array
+        if (!row.TryGetField("_iUseEffect", out var effects) || effects.ValueKind != JsonValueKind.Array
             || effects.GetArrayLength() != 1 || effects[0].ValueKind != JsonValueKind.Array
             || effects[0].GetArrayLength() == 0) return false;
         return GameData.Number(effects[0][0]) is 200 or 201;
@@ -185,7 +193,7 @@ public sealed partial class CharacterInventoryService
 
     private static bool HandlesLifeItem(JsonElement row)
     {
-        if (!row.TryGetProperty("_iUseEffect", out var effects) || effects.ValueKind != JsonValueKind.Array
+        if (!row.TryGetField("_iUseEffect", out var effects) || effects.ValueKind != JsonValueKind.Array
             || effects.GetArrayLength() != 1 || effects[0].ValueKind != JsonValueKind.Array) return false;
         var effect = effects[0];
         long Arg(int n) => effect.GetArrayLength() > n ? (long)(GameData.Number(effect[n]) ?? 0) : 0;
@@ -194,7 +202,7 @@ public sealed partial class CharacterInventoryService
 
     private bool CanApplyUseEffects(JsonElement row)
     {
-        if (GameData.Int(row, "_iIsUse") == 0 || !row.TryGetProperty("_iUseEffect", out var effects)
+        if (GameData.Int(row, "_iIsUse") == 0 || !row.TryGetField("_iUseEffect", out var effects)
             || effects.ValueKind != JsonValueKind.Array || effects.GetArrayLength() == 0) return false;
         bool wing = IsWing(row);
         foreach (var effect in effects.EnumerateArray())
@@ -220,7 +228,7 @@ public sealed partial class CharacterInventoryService
     private static bool IsWing(JsonElement row) => UseActions(row).Any(a => a is JumpSameMap or JumpOtherMap);
 
     private static IEnumerable<int> UseActions(JsonElement row) =>
-        row.TryGetProperty("_iUseEffect", out var effects) && effects.ValueKind == JsonValueKind.Array
+        row.TryGetField("_iUseEffect", out var effects) && effects.ValueKind == JsonValueKind.Array
             ? effects.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Array && e.GetArrayLength() > 0)
                 .Select(e => (int)(GameData.Number(e[0]) ?? 0))
             : [];
@@ -257,11 +265,11 @@ public sealed partial class CharacterInventoryService
 
     /// <summary>
     /// ItemConfig._iUseEffect [[actionId, args...]] for server actions (ActionConfig _iEXECHost 1): 100 RecoverFixed
-    /// [1 HP / 2 SP, flat, percent of max /10000], 203 GivePlayerBuff [buffId]. Others are logged.
-    /// </summary>
-    private async Task ApplyUseEffectsAsync(GameSession session, JsonElement row, int count, ItemUseReq? req = null)
+    /// [1 HP / 2 SP, flat, percent of max /10000], 203 GivePlayerBuff [buffId]. Others are logged. Returns a wing jump.</summary>
+    private async Task<Func<Task>?> ApplyUseEffectsAsync(GameSession session, JsonElement row, int count, ItemUseReq? req = null)
     {
-        if (!row.TryGetProperty("_iUseEffect", out var effects) || effects.ValueKind != JsonValueKind.Array) return;
+        Func<Task>? move = null;
+        if (!row.TryGetField("_iUseEffect", out var effects) || effects.ValueKind != JsonValueKind.Array) return move;
         foreach (var e in effects.EnumerateArray())
         {
             if (e.ValueKind != JsonValueKind.Array || e.GetArrayLength() == 0 || GameData.Number(e[0]) is not { } action) continue;
@@ -279,11 +287,11 @@ public sealed partial class CharacterInventoryService
                 case 203:
                     if (GiveBuff != null) await GiveBuff(session, (int)Arg(1), 0);
                     break;
-                case JumpSameMap when WingJump != null:
-                    await WingJump(session, session.SceneEntry);
+                case JumpSameMap when WingJump is { } sameMap:
+                    move = () => sameMap(session, session.SceneEntry);
                     break;
-                case JumpOtherMap when WingJump != null && req != null && WingDestination(row, req) is { } destination:
-                    await WingJump(session, destination);
+                case JumpOtherMap when WingJump is { } otherMap && req != null && WingDestination(row, req) is { } destination:
+                    move = () => otherMap(session, destination);
                     break;
                 case var client when ClientHosted(client):
                     break;
@@ -292,6 +300,7 @@ public sealed partial class CharacterInventoryService
                     break;
             }
         }
+        return move;
     }
 
     /// <summary>31301 sort: items of the pack ordered by ItemConfig._iSort then id; the reply must echo the request.</summary>
@@ -314,12 +323,14 @@ public sealed partial class CharacterInventoryService
     internal DBPackInfo FullPack(IEnumerable<InvItem> items)
     {
         var pack = new DBPackInfo();
+        InvItem? last = null;
         foreach (var item in items)
         {
             pack.Items[item.Guid] = ItemInfo(item);
             pack.SortedIndex[item.Guid] = item.Sort;
-            pack.PackCapacity = PackCapacity(item.Pack);
+            last = item;
         }
+        if (last != null) pack.PackCapacity = PackCapacity(last.Pack);
         return pack;
     }
 
@@ -342,8 +353,7 @@ public sealed partial class CharacterInventoryService
     /// the combine list (LC_CompositionHelper.BuildComposableItemsFromConfig). Pack 3 must also hold cards only: the 5009
     /// handler sorts it with LC_ItemHelper.SortFuncs[4], which compares kCardInfo.iCardStar, filled only for
     /// enum_ItemType.Card, so a card fragment (_iBagTab 3, type 9) beside a same-quality card made the sort throw and
-    /// the client dropped the whole bag.
-    /// </summary>
+    /// the client dropped the whole bag.</summary>
     internal static int ConfigPack(GameData data, JsonElement row)
     {
         long type = GameData.Int(row, "_iType");

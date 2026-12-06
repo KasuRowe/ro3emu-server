@@ -226,14 +226,17 @@ public sealed partial class MailService(AccountStore accounts, RoleStore roles, 
         transaction.Add(new FinancialMailAppendPlan(role, key, letter, now.UtcTicks));
     }
 
-    // Award letters (1042/1045) written before 11.10 carry the currency, tab and item as strings; the client decoder
+    // Award letters (1042/1045, the dungeon letters 1053-1055, the auction cancel 1040 and guild dividend 1100) written
+    // before 11.10 / 12.03 carry the currency, tab and item as strings; the client decoder
     // reads integers and logs a Lua error per letter on every mail sync. Without parameters it shows the bare text.
     // Stall sale letters (1029) written before #480 carry six LanguageData strings; the client reads 1029 as a
     // StallsRecord, fails in ParseMailInfo and drops the whole row, zeny included. Without parameters the row shows
     // and its zeny can be claimed. A StallsRecord has no length-delimited field 1, so it parses to no LanguageData params.
     internal static bool LegacyAwardParams(Letter mail) => mail.TemplateId switch
     {
-        1042 or 1045 => LanguageData.Parser.ParseFrom(mail.ContentParams).Param.Any(p => p.Tp != LanguageParamType.Int),
+        // Auction letters written with text instead of ids (1053 won, 1054 dividend, 1055 outbid, 1040 cancel, 1100 guild dividend).
+        1040 or 1042 or 1045 or 1053 or 1054 or 1055 or 1100 =>
+            LanguageData.Parser.ParseFrom(mail.ContentParams).Param.Any(p => p.Tp != LanguageParamType.Int),
         1029 => LegacyStallSale(mail.ContentParams),
         _ => false,
     };
@@ -370,7 +373,7 @@ public sealed partial class MailService(AccountStore accounts, RoleStore roles, 
     /// <paramref name="persist"/> adds may throw to refuse the delivery; nothing of it is then written.
     /// </summary>
     public Task<string> SendRawOnceAsync(long role, string title, string content, IReadOnlyList<Attachment> attachments,
-        string deliveryKey, Action<RoleItemPlanBuilder> persist)
+        string deliveryKey, Action<RoleItemPlanBuilder> persist, Ownership.OwnerContext? ownerContext = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deliveryKey);
         ArgumentNullException.ThrowIfNull(attachments);
@@ -378,7 +381,7 @@ public sealed partial class MailService(AccountStore accounts, RoleStore roles, 
         return DeliverAsync(role, new Letter
         {
             Title = title, Content = content, DeliveryKey = deliveryKey, Attachments = [.. attachments]
-        }, null, attachments.Count > 0 ? 30 : 7, persist);
+        }, null, attachments.Count > 0 ? 30 : 7, persist, ownerContext);
     }
 
     /// <summary>

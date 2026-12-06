@@ -1,0 +1,481 @@
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Ro3Emu.Server;
+using Ro3Emu.Server.Diagnostics;
+using Ro3Emu.Server.Game;
+using Ro3Emu.Server.Maps;
+
+namespace Ro3Emu.Tests;
+
+/// <summary>Stage E1 accounting (LoopShards): placement, the running shard, and what counts as touching another loop.</summary>
+public sealed class LoopShardsTests
+{
+    private static LoopShards Shards(GameLoop loop, int mapLoops) =>
+        new(loop, Options.Create(new ServerOptions { Loops = { MapLoops = mapLoops } }));
+
+    private static JsonElement Snapshot(LoopShards shards) => JsonSerializer.SerializeToElement(shards.Snapshot());
+
+    [Fact]
+    public void OffByDefaultAndThenEveryMapIsTheWorlds()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, 0);
+        Assert.False(shards.Enabled);
+        Assert.Null(loop.Shards);
+        Assert.Equal(LoopShards.World, shards.ShardOf(10));
+        shards.TouchMap(10, "t");
+        Assert.Equal(0, Snapshot(shards).GetProperty("touches").GetInt64());
+    }
+
+    [Fact]
+    public async Task MapsGoToTheEmptiestLoopAndForeignTouchesAreCounted()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, 2);
+        Assert.Same(shards, loop.Shards);
+        int[] placed = [shards.ShardOf(10), shards.ShardOf(20), shards.ShardOf(30), shards.ShardOf(10)];
+        Assert.Equal([1, 2, 1, 1], placed);
+
+        await shards.RunAsync(1, async () =>
+        {
+            await Task.Yield();
+            shards.TouchMap(10, "t"); // its own map
+            shards.TouchMap(20, "t"); // the other loop's
+        });
+        shards.TouchMap(30, "t"); // from the world loop
+        using (shards.Enter(2)) shards.TouchMap(20, "t");
+        Assert.Equal(LoopShards.World, shards.Current);
+
+        var snapshot = Snapshot(shards);
+        Assert.Equal(4, snapshot.GetProperty("touches").GetInt64());
+        Assert.Equal(2, snapshot.GetProperty("violations").GetInt64());
+        Assert.Equal([2, 1], snapshot.GetProperty("mapsPerShard").EnumerateArray().Select(x => x.GetInt32()));
+        shards.Reset();
+        Assert.Equal(0, Snapshot(shards).GetProperty("violations").GetInt64());
+    }
+
+    [Fact]
+    public async Task QueuedWorkKeepsTheShardThatQueuedIt()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, 2);
+        int seen = -1;
+        Func<Task>? bound = null;
+        await shards.RunAsync(2, () =>
+        {
+            bound = shards.Bind(() => { seen = shards.Current; return Task.CompletedTask; });
+            return Task.CompletedTask;
+        });
+        Assert.NotNull(bound);
+        await bound(); // run later, from the world loop
+        Assert.Equal(2, seen);
+        // Unbound work (a ticker's post), and work queued from the world loop, stays as it is.
+        var plain = () => Task.CompletedTask;
+        Assert.Same(plain, shards.Bind(plain));
+        await shards.RunAsync(LoopShards.World, () => { Assert.Same(plain, shards.Bind(plain)); return Task.CompletedTask; });
+    }
+
+    [Fact]
+    public void ASessionIsTheWorldsUntilItsRoleIsInAScene()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, 2);
+        var session = new GameSession(null!, null!);
+        Assert.Equal(LoopShards.World, shards.ShardOf(session)); // no role
+        session.Role = new Ro3Emu.Server.Accounts.Role(7, "a7", 1, "role7", 1, 1000, 1, 1, 0, 0, 10100, 0, 0, 0, 0);
+        Assert.Equal(LoopShards.World, shards.ShardOf(session)); // no scene
+        session.SceneEntry = 10100;
+        session.SceneLoading = true;
+        Assert.Equal(LoopShards.World, shards.ShardOf(session)); // the first scene still loading, no map placed
+        Assert.Equal(0, Snapshot(shards).GetProperty("mapsPerShard").EnumerateArray().Sum(x => x.GetInt32()));
+        session.SceneLoading = false;
+        int shard = shards.ShardOf(session);
+        Assert.NotEqual(LoopShards.World, shard);
+        Assert.Equal(shard, shards.ShardOf(session.WorldScene));
+        shards.Unplace(session.WorldScene);
+        Assert.Equal(0, Snapshot(shards).GetProperty("mapsPerShard").EnumerateArray().Sum(x => x.GetInt32()));
+    }
+
+    [Fact]
+    public void ATickersStepForOneSessionRunsOnThatSessionsLoop()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var session = new GameSession(null!, null!)
+        {
+            Role = new Ro3Emu.Server.Accounts.Role(7, "a7", 1, "role7", 1, 1000, 1, 1, 0, 0, 10100, 0, 0, 0, 0),
+            SceneEntry = 10100,
+        };
+        using (loop.EnterSession(session)) { } // the split off: nothing to enter or restore
+        var shards = Shards(loop, 2);
+        using (loop.EnterSession(session))
+        {
+            Assert.Equal(shards.ShardOf(session), shards.Current);
+            shards.Touch(session, "slot");
+        }
+        Assert.Equal(LoopShards.World, shards.Current);
+        Assert.Equal(0, Snapshot(shards).GetProperty("violations").GetInt64());
+    }
+
+    private sealed class StepRecorder(GameLoop loop, LoopShards shards, TimeSpan interval) : IShardTicker
+    {
+        public List<string> Steps { get; } = [];
+        public TimeSpan Interval => interval;
+        public void Tick(GameTime time) => loop.TickShards(this, time);
+
+        public void Tick(GameTime time, ShardView shard)
+        {
+            Steps.Add($"{shard.Shard}@{shards.Current}:{string.Join(",", shard.Sessions.Select(s => s.Role!.Id))}");
+            if (shard.Shard == 1) throw new InvalidOperationException("one loop's step fails");
+        }
+    }
+
+    [Fact]
+    public void AShardTickerStepsEachLoopWithItsOwnSessionsOnItsInterval()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, 2);
+        static GameSession Online(long id, long scene) => new(null!, null!)
+        {
+            Role = new Ro3Emu.Server.Accounts.Role(id, "a" + id, 1, "role" + id, 1, 1000, 1, 1, 0, 0, 10100, 0, 0, 0, 0),
+            SceneEntry = scene,
+        };
+        // Two maps (one per map loop), a role without a scene (the world's) and a session without a role (left out).
+        GameSession[] all = [Online(1, 10100), Online(2, 10200), Online(3, 10100), new(null!, null!), Online(4, 0)];
+        loop.ShardSessions = () => all;
+        var ticker = new StepRecorder(loop, shards, TimeSpan.FromSeconds(1));
+
+        ticker.Tick(new GameTime(TimeSpan.FromMilliseconds(500), default));
+        Assert.Empty(ticker.Steps); // not due yet
+        ticker.Tick(new GameTime(TimeSpan.FromSeconds(1), default));
+        // Every loop steps inside its own shard; the step that throws on loop 1 does not stop loop 2's.
+        Assert.Equal(["0@0:4", "1@1:1,3", "2@2:2"], ticker.Steps);
+        ticker.Tick(new GameTime(TimeSpan.FromSeconds(1.5), default));
+        Assert.Equal(3, ticker.Steps.Count); // the loop keeps one due time for all loops' steps
+        Assert.Equal(LoopShards.World, shards.Current);
+        Assert.Equal(0, Snapshot(shards).GetProperty("violations").GetInt64());
+
+        // Outside the loop's own ticker pass every call sees the sessions as they are now, even at the same time.
+        var everyTick = new StepRecorder(loop, shards, TimeSpan.Zero);
+        everyTick.Tick(new GameTime(TimeSpan.FromSeconds(1), default));
+        all = [all[0]];
+        everyTick.Tick(new GameTime(TimeSpan.FromSeconds(1), default));
+        Assert.Equal(["0@0:4", "1@1:1,3", "2@2:2", "0@0:", "1@1:1", "2@2:"], everyTick.Steps);
+    }
+
+    private sealed class NoSink : IAoiSink
+    {
+        public Task EnterAsync(GameSession viewer, GameSession subject) => Task.CompletedTask;
+        public Task MoveAsync(GameSession viewer, GameSession subject, Romsg.WalkReq walk) => Task.CompletedTask;
+        public Task TurnAsync(GameSession viewer, GameSession subject, float face) => Task.CompletedTask;
+        public Task LeaveAsync(GameSession viewer, GameSession subject) => Task.CompletedTask;
+        public Task UnitsChangedAsync(GameSession viewer, IReadOnlyList<WorldUnit> entered, IReadOnlyList<long> left) => Task.CompletedTask;
+        public Task UnitMoveAsync(GameSession viewer, Romsg.MovementChangeNtf movement) => Task.CompletedTask;
+    }
+
+    private sealed class ProbeUnit : WorldUnit
+    {
+        public override Romsg.EntityBase Entity() => new();
+    }
+
+    private static readonly UnitSlot<List<int>> FirstSlot = new();
+    private static readonly UnitSlot<string> SecondSlot = new();
+
+    [Fact]
+    public void AUnitSlotHoldsItsOwnUnitsStateAndAMapOfItHasTheTableCalls()
+    {
+        var a = new ProbeUnit { Uid = 1, SceneEntry = 10100 };
+        var b = new ProbeUnit { Uid = 2, SceneEntry = 10100 };
+        Assert.NotEqual(FirstSlot.Index, SecondSlot.Index);
+        Assert.Null(a.GetSlot(FirstSlot));
+        a.SetSlot(SecondSlot, null); // clearing an unset slot allocates nothing
+        var map = new UnitMap<List<int>>(FirstSlot);
+        map.GetOrCreateValue(a, static () => []).Add(7);
+        Assert.Equal([7], map[a]);
+        Assert.False(map.ContainsKey(b));
+        Assert.False(map.TryGetValue(b, out _));
+        a.SetSlot(SecondSlot, "x");
+        Assert.True(map.Remove(a));
+        Assert.False(map.Remove(a));
+        Assert.Equal("x", a.GetSlot(SecondSlot));
+        map.AddOrUpdate(b, [1]);
+        Assert.Equal([1], map[b]);
+        Assert.Throws<KeyNotFoundException>(() => map[a]);
+    }
+
+    [Fact]
+    public async Task AUnitSlotCountsATouchOfItsUnitsMap()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, 2);
+        var world = new World(new NoSink(), loop, NullLogger<World>.Instance);
+        var unit = new ProbeUnit { Uid = 1, SceneEntry = 10100 };
+        world.Map(unit.WorldScene).Add(unit); // a map hands its units the loop split
+        shards.Reset();
+        int own = shards.ShardOf(unit.WorldScene);
+        await shards.RunAsync(own, () => { unit.SetSlot(SecondSlot, "x"); return Task.CompletedTask; });
+        Assert.Equal(0, Snapshot(shards).GetProperty("violations").GetInt64());
+        Assert.Equal("x", unit.GetSlot(SecondSlot)); // from the world loop
+        var snapshot = Snapshot(shards);
+        Assert.Equal(2, snapshot.GetProperty("touches").GetInt64());
+        Assert.Equal("unit-slot W->M off-loop", Assert.Single(snapshot.GetProperty("byOrigin").EnumerateObject()).Name);
+    }
+
+    [Fact]
+    public async Task AViolationNamesTheWorkAndTheCaller()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, 2);
+        await shards.RunAsync(1, () => { TouchOtherMap(shards); return Task.CompletedTask; });
+        var snapshot = Snapshot(shards);
+        Assert.Equal("t M->M off-loop", Assert.Single(snapshot.GetProperty("byOrigin").EnumerateObject()).Name);
+        // The first violation is sampled, with the caller's own method rather than its compiler-generated types.
+        Assert.Contains("LoopShardsTests.TouchOtherMap", Assert.Single(snapshot.GetProperty("bySite").EnumerateObject()).Name);
+    }
+
+    private static void TouchOtherMap(LoopShards shards)
+    {
+        shards.ShardOf(10);
+        shards.TouchMap(20, "t");
+    }
+
+    private readonly TaskCompletionSource<int> _posted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<int> _scheduled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private LoopShards? _shards;
+
+    private Task PostedOnSession() { _posted.SetResult(_shards?.Current ?? -1); return Task.CompletedTask; }
+    private Task ScheduledOnMap() { _scheduled.SetResult(_shards?.Current ?? -1); return Task.CompletedTask; }
+    private readonly TaskCompletionSource<int> _onWorld = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task ScheduledOnWorld() { _onWorld.SetResult(_shards?.Current ?? -1); return Task.CompletedTask; }
+
+    [Fact]
+    public async Task ASessionDeadlineRunsOnTheSessionsLoopAndAGlobalOneOnTheWorlds()
+    {
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance);
+        var shards = Shards(loop, 2);
+        await loop.StartAsync(default);
+        var session = new GameSession(null!, null!)
+        {
+            Role = new Ro3Emu.Server.Accounts.Role(7, "a7", 1, "role7", 1, 1000, 1, 1, 0, 0, 10100, 0, 0, 0, 0),
+            SceneEntry = 10100,
+            Shards = shards,
+        };
+        int own = shards.ShardOf(session);
+        Assert.NotEqual(LoopShards.World, own);
+        var deadlines = new Deadlines(loop);
+        var onSession = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var onWorld = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var onRealm = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var due = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await loop.InvokeAsync(async () =>
+        {
+            // The session's own work sets its deadline; the world sets the global one. Even a tick run from a map's work
+            // posts the global callback on the world's loop.
+            await shards.RunAsync(own, () =>
+            {
+                deadlines.Set(session, "k", due, (_, _, _, _) => { onSession.TrySetResult(shards.Current); return Task.CompletedTask; });
+                return Task.CompletedTask;
+            });
+            deadlines.SetGlobal("g", due, (_, _, _) => { onWorld.TrySetResult(shards.Current); return Task.CompletedTask; });
+            await shards.RunAsync(own, () => { deadlines.Tick(default); return Task.CompletedTask; });
+        });
+        Assert.Equal(own, await onSession.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(LoopShards.World, await onWorld.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        var snapshot = Snapshot(shards);
+        Assert.True(snapshot.GetProperty("touches").GetInt64() > 0);
+        Assert.Equal(0, snapshot.GetProperty("violations").GetInt64());
+        // A realm-scoped session deadline runs on the world's loop (its check of the session counts as a crossing).
+        await loop.InvokeAsync(() => shards.RunAsync(own, () =>
+        {
+            deadlines.Set(session, "r", due, (_, _, _, _) => { onRealm.TrySetResult(shards.Current); return Task.CompletedTask; },
+                realmScope: true);
+            deadlines.Tick(default);
+            return Task.CompletedTask;
+        }));
+        Assert.Equal(LoopShards.World, await onRealm.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        await loop.StopAsync(default);
+        deadlines.Dispose();
+    }
+
+    [Fact]
+    public async Task SessionAndMapWorkRunsOnItsOwnersLoopUnderTheCallersName()
+    {
+        using var metrics = new ServerMetrics(observeRuntime: false);
+        using var loop = new GameLoop(NullLogger<GameLoop>.Instance, metrics);
+        var shards = _shards = Shards(loop, 2);
+        await loop.StartAsync(default);
+        var session = new GameSession(null!, null!)
+        {
+            Role = new Ro3Emu.Server.Accounts.Role(7, "a7", 1, "role7", 1, 1000, 1, 1, 0, 0, 10100, 0, 0, 0, 0),
+            SceneEntry = 10100,
+        };
+        int own = shards.ShardOf(session), map = shards.ShardOf(30);
+        Assert.NotEqual(own, map);
+        int trackedOnSession = -1, trackedOnMap = -1, detachedOnSession = -1;
+        await loop.InvokeAsync(() => shards.RunAsync(map, () =>
+        {
+            // Each is queued from the other loop: it runs where its session or map is, not where it was queued.
+            loop.PostRuntimeOn(session, PostedOnSession);
+            loop.TrackRuntimeDetached(session, "t", () => { trackedOnSession = shards.Current; return Task.CompletedTask; });
+            loop.TrackDetachedOn(session, "t", () => { detachedOnSession = shards.Current; return Task.CompletedTask; });
+            return shards.RunAsync(own, () =>
+            {
+                loop.ScheduleRuntime(30, TimeSpan.Zero, ScheduledOnMap);
+                loop.ScheduleRuntimeOnWorld(TimeSpan.Zero, ScheduledOnWorld); // not the map loop that queued it
+                loop.TrackRuntimeDetached(30, "t", () => { trackedOnMap = shards.Current; return Task.CompletedTask; });
+                return Task.CompletedTask;
+            });
+        }));
+        Assert.Equal(own, await _posted.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(map, await _scheduled.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(LoopShards.World, await _onWorld.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal((own, map, own), (trackedOnSession, trackedOnMap, detachedOnSession));
+
+        await loop.InvokeAsync(() => Task.CompletedTask); // the items before it are recorded once this one runs
+        var names = JsonSerializer.SerializeToElement(metrics.Snapshot(), JsonSerializerOptions.Web).GetProperty("loop").GetProperty("itemWork")
+            .EnumerateObject().Select(x => x.Name).ToList();
+        // Named through the loop's and the shards' own wrappers for the caller's work.
+        Assert.Contains("LoopShardsTests." + nameof(PostedOnSession), names);
+        Assert.Contains("LoopShardsTests." + nameof(ScheduledOnMap), names);
+        Assert.Contains("LoopShardsTests." + nameof(ScheduledOnWorld), names);
+        Assert.DoesNotContain(names, n => n.StartsWith("GameLoop", StringComparison.Ordinal) || n.StartsWith("LoopShards.", StringComparison.Ordinal));
+        await loop.StopAsync(default); // the loop thread is done before the metrics it writes are disposed
+    }
+
+    [Fact]
+    public async Task ARunningServerCountsWithoutChangingWhatPlayersSee()
+    {
+        // A fake clock: no regeneration or other timed work touches the players between the reset and the read.
+        await using var server = await TestServer.StartSyntheticAsync(o => o.Loops.MapLoops = 2, TestServer.CreateFakeClock());
+        await using var alice = await server.InWorldAsync("Alice");
+        await using var bob = await server.InWorldAsync("Bob");
+        Assert.NotNull(server.Session(alice).Shards);
+
+        using var http = Operator.Client(server.Http);
+        var snapshot = await http.GetFromJsonAsync<JsonElement>("/ro3emu/metrics/shards");
+        Assert.True(snapshot.GetProperty("enabled").GetBoolean());
+        Assert.True(snapshot.GetProperty("touches").GetInt64() > 0);
+        // Role work queued from the world loop (a service ticker's post) runs on the loop of the session's map.
+        var session = server.Session(alice);
+        var shards = server.Service<LoopShards>();
+        var ran = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await server.OnLoopAsync(() => server.Loop.PostOwned(session, () => { ran.SetResult(shards.Current); return Task.CompletedTask; }));
+        int expected = await server.OnLoopAsync(() => Task.FromResult(shards.ShardOf(session)));
+        Assert.NotEqual(LoopShards.World, expected);
+        Assert.Equal(expected, await ran.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        (await http.PostAsync("/ro3emu/metrics/reset", null)).EnsureSuccessStatusCode();
+        Assert.Equal(0, (await http.GetFromJsonAsync<JsonElement>("/ro3emu/metrics/shards")).GetProperty("touches").GetInt64());
+    }
+
+    [ClientDataFact]
+    public async Task WithTheLoopSplitStatusEffectsTickAndEndOnTheLoopOfTheirBearer()
+    {
+        await using var server = await TestServer.StartClientAsync(o => o.Loops.MapLoops = 2);
+        await using var alice = await server.InWorldAsync("Alice");
+        var s = server.Session(alice);
+        var monsters = server.Service<MonsterService>();
+        var buffs = server.Service<BuffService>();
+        var shards = server.Service<LoopShards>();
+        var monster = await server.OnLoopAsync(async () => (await monsters.SpawnSingleAsync(s.SceneEntry, 5000001,
+            new MapPoint(s.Position.X + 1, s.Position.Y, s.Position.Z, 0), s.InstanceId,
+            customTemplate: monsters.Template(5000001)! with { RoamDistance = 0, Atk = 1, Matk = 1 }))!);
+        await server.OnLoopAsync(async () =>
+        {
+            shards.Reset();
+            // A field curse that ticks on Alice, a stun on the monster: both short.
+            await buffs.AddAsync(s, 5001801, 2500, monster.Uid);
+            await buffs.AddSupportAsync(monster, 901601, 500, s.Role!.Id);
+        });
+        await server.UntilAsync(() => !s.Buffs.Any(b => b.ConfigId == 5001801)
+            && buffs.UnitBuffs(monster).Count == 0 && buffs.PeriodicCountOf(s) == 0, "the buffs ticked and ended");
+        // The ticker's steps, the periodic ticks and the expiries ("periodic buff tick", "buff expiration", "unit buff
+        // expiration") read the session's and the unit's slots on the loop of their map. Only the test's own reads from
+        // the world loop count, under its name.
+        var origins = JsonSerializer.SerializeToElement(shards.Snapshot()).GetProperty("byOrigin").EnumerateObject()
+            .Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.Contains("buff", StringComparison.OrdinalIgnoreCase));
+        Assert.All(origins.Where(o => o.StartsWith("slot ", StringComparison.Ordinal) || o.StartsWith("unit-slot ", StringComparison.Ordinal)),
+            o => Assert.True(o.Contains(nameof(TestServer), StringComparison.Ordinal) || o.Contains(nameof(LoopShardsTests), StringComparison.Ordinal), o));
+    }
+
+    [ClientDataFact]
+    public async Task WithTheLoopSplitAnAuraStaysOnItsMapAndStartsAgainWhereItsCarrierLoads()
+    {
+        const int HolyLight = 2328101, HolyLightBuff = 2328301; // the carrier keeps it across maps (_iSceneClear 0)
+        await using var server = await TestServer.StartClientAsync(o => o.Loops.MapLoops = 2);
+        await using var alice = await server.InWorldAsync("Alice");
+        await using var bob = await server.InWorldAsync("Bob");
+        var (a, b) = (server.Session(alice), server.Session(bob));
+        var buffs = server.Service<BuffService>();
+        var scenes = server.Service<SceneService>();
+        var shards = server.Service<LoopShards>();
+        await server.OnLoopAsync(() => scenes.TeleportInMapAsync(b, new MapPoint(a.Position.X + 2, a.Position.Y, a.Position.Z, 0)));
+        await server.OnLoopAsync(() => buffs.AddAsync(a, HolyLight, 60_000, a.Role!.Id));
+        await server.UntilAsync(() => b.Buffs.Any(x => x.ConfigId == HolyLightBuff), "the aura on Bob");
+        // Alice goes to a map of the other loop: Bob, left behind, loses the aura on his map's loop, and Alice's aura
+        // carries starts again once her new scene is loaded.
+        long start = a.SceneEntry, away = await server.OnLoopAsync(() => Task.FromResult(OtherLoopsMap(shards, start)));
+        await server.OnLoopAsync(() => shards.Reset());
+        await server.OnLoopAsync(async () => Assert.True(await scenes.EnterSceneAsync(a, away)));
+        await TestServer.NextAsync(alice, MsgId.SwitchSceneLine, Romsg.SwitchSceneLineResp.Parser, r => r.SceneEntry == away);
+        await alice.SendGameAsync(MsgId.SceneLoaded, new Romsg.SceneLoadedReq { SceneId = away });
+        await server.UntilAsync(() => !b.Buffs.Any(x => x.ConfigId == HolyLightBuff), "Bob losing the aura");
+        await server.UntilAsync(() => a.Buffs.Any(x => x.ConfigId == HolyLight) && buffs.HaloCount == 1, "Alice's aura registered on her new map");
+        var origins = JsonSerializer.SerializeToElement(shards.Snapshot()).GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.Contains("aura", StringComparison.Ordinal));
+    }
+
+    [ClientDataFact]
+    public async Task WithTheLoopSplitALinesRespawnRunsOnTheLoopOfItsMap()
+    {
+        await using var server = await TestServer.StartClientAsync(o => o.Loops.MapLoops = 2);
+        var monsters = server.Service<MonsterService>();
+        var world = server.Service<World>();
+        var shards = server.Service<LoopShards>();
+        var line = RuntimeMapKey.Public(10640); // Shipwreck Labyrinth Floor 1: one pool group
+        MonsterUnit dead = null!;
+        int alive = 0;
+        int Kin() => world.UnitsIn(line.WorldScene).OfType<MonsterUnit>().Count(m => m.Group == dead.Group && !m.Dead);
+        await server.OnLoopAsync(() => shards.RunAsync(shards.ShardOf(line.WorldScene), async () =>
+        {
+            await monsters.EnsureSpawnedAsync(line);
+            dead = world.UnitsIn(line.WorldScene).OfType<MonsterUnit>().First(m => m.Group.Pool);
+            alive = Kin();
+            await monsters.KillAsync(dead);
+        }));
+        await server.OnLoopAsync(() => shards.Reset());
+        // The corpse deadline, then the replacement's, each stepped by the line's own loop.
+        for (int step = 1; step <= 2; step++)
+        {
+            var at = server.Loop.Now + TimeSpan.FromMinutes(step * 10);
+            await server.OnLoopAsync(() => monsters.Tick(new GameTime(at, TimeSpan.Zero)));
+            await server.UntilAsync(() => !world.UnitsIn(line.WorldScene).Contains(dead), "the corpse removed");
+        }
+        await server.UntilAsync(() => Kin() == alive, "the replacement");
+        var origins = JsonSerializer.SerializeToElement(shards.Snapshot()).GetProperty("byOrigin").EnumerateObject().Select(o => o.Name).ToList();
+        Assert.DoesNotContain(origins, o => o.StartsWith("map-local", StringComparison.Ordinal) || o.Contains("monster deadline", StringComparison.Ordinal));
+    }
+
+    /// <summary>A town on another loop than <paramref name="scene"/>'s.</summary>
+    private static long OtherLoopsMap(LoopShards shards, long scene)
+    {
+        foreach (long candidate in (long[])[10100, 10200, 10300, 10400, 10500, 10600, 10700])
+            if (candidate != scene && shards.ShardOf(candidate) != shards.ShardOf(scene)) return candidate;
+        throw new InvalidOperationException("No town on another loop.");
+    }
+
+    [Fact]
+    public async Task OffByDefaultOnARunningServer()
+    {
+        await using var server = await TestServer.StartSyntheticAsync();
+        await using var alice = await server.InWorldAsync("Alice");
+        Assert.Null(server.Session(alice).Shards);
+        Assert.Null(server.Loop.Shards);
+        using var http = Operator.Client(server.Http);
+        var snapshot = await http.GetFromJsonAsync<JsonElement>("/ro3emu/metrics/shards");
+        Assert.False(snapshot.GetProperty("enabled").GetBoolean());
+        Assert.Equal(0, snapshot.GetProperty("touches").GetInt64());
+    }
+}

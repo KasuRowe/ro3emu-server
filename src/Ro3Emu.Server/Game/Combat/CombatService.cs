@@ -32,7 +32,7 @@ public sealed class AttackLoop
 /// player death (31049 state) and revive (31013), regeneration. The damage formula is reconstructed from the operand
 /// names and constants the client carries (§3.6): everything there is marked inferred.
 /// </summary>
-public sealed partial class CombatService : IGameTicker
+public sealed partial class CombatService : IShardTicker
 {
     public const uint LockEnemy = 31029;
     public const uint UseSkill = 31102;
@@ -50,7 +50,7 @@ public sealed partial class CombatService : IGameTicker
     private const long CutSceneProtectionMs = 120_000;
     private const long AttackOutOfReachMs = 3000; // (inferred) a loop on a target it cannot reach ends instead of waiting for ever
     private const long OutOfCombatMs = 10000;          // PublicParamConfig.OutOfCombatTime
-    private const long RegenIntervalMs = 5000;         // PublicParamConfig.AutoRecoverInterval
+    internal const long RegenIntervalMs = 5000;         // PublicParamConfig.AutoRecoverInterval
     public const uint SkillCdUpdate = 31113;
 
     private readonly World _world;
@@ -69,10 +69,10 @@ public sealed partial class CombatService : IGameTicker
     /// fixed rolls, so a prepared lethal basic attack cannot randomly miss (the "first swing missed" flaky class).</summary>
     internal CombatRolls Rolls { get; set; } = new();
     private long _sessionIds;
-    private long _regenSlot = -1;
-    /// <summary>Monsters whose fight bit is set: the out-of-combat check walks these instead of every unit of every
-    /// map each tick. Entries leave on the clear or when the unit leaves the world.</summary>
-    private readonly HashSet<MonsterUnit> _fightingMonsters = [];
+    /// <summary>Monsters whose fight bit is set, by the loop of their map: each loop's out-of-combat check walks its own
+    /// instead of every unit of every map each tick. Entries leave on the clear, or at that loop's next tick once the unit
+    /// is off its map (its map may be closed and unplaced by then, so the loop is not looked up again).</summary>
+    private readonly ShardLocal<HashSet<MonsterUnit>> _fightingMonsters;
 
     public const int BeforeKilledOrderTower = -200;
     public const int BeforeKilledOrderDungeon = -100;
@@ -109,6 +109,7 @@ public sealed partial class CombatService : IGameTicker
     {
         public Dictionary<int, int> TemporarySlotRows { get; } = [];
         public string ParameterSignature { get; set; } = "";
+        internal IReadOnlyList<SkillParameterRules.Modifier>? RefreshedModifiers { get; set; } // what the last 31132 refresh was built from
         /// <summary>Current mode per skill group (0 = default, 1+ = alternate mode).</summary>
         public Dictionary<int, int> GroupModes { get; } = [];
         public bool TrainingPaused { get; set; }
@@ -293,15 +294,11 @@ public sealed partial class CombatService : IGameTicker
         internal int Users;
     }
     private readonly Dictionary<long, InstanceDeathGate> _instanceDeathGates = [];
-    private sealed class LethalFinalization { internal int Started; }
-    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<MonsterUnit, LethalFinalization>
-        _finalizedLethalPublications = [];
 
     internal async Task FinalizeLethalPublicationAsync(MonsterUnit monster)
     {
         if (!monster.Dead) return;
-        var state = _finalizedLethalPublications.GetValue(monster, _ => new LethalFinalization());
-        if (Interlocked.Exchange(ref state.Started, 1) != 0) return;
+        if (Interlocked.Exchange(ref monster.LethalPublicationStarted, 1) != 0) return;
         await AfterLethalPublication.InvokeAsync(monster);
     }
 
@@ -524,6 +521,7 @@ public sealed partial class CombatService : IGameTicker
         this._sessions = sessions;
         this._data = data;
         this._loop = loop;
+        _fightingMonsters = new(loop, () => []);
         this._log = log;
         AfterLethalPublication = new("Combat.AfterLethalPublication", log, isolateErrors: true, isolateCancellation: true);
         _buffs.UnitChanged.Subscribe(PublishMonsterAttributesAsync);
@@ -536,7 +534,6 @@ public sealed partial class CombatService : IGameTicker
         scene.Leaving.Subscribe(buffs.ClearOnSceneAsync, order: SceneService.LeaveOrderCombat);
         character.ExtraAttributes.Subscribe(PassiveAttributes);
         character.ExtraAttributes.Subscribe(ResonanceAttributes); // Job Resonance stats (CombatService.Restraint)
-        world.UnitRemoved.Add(unit => { if (unit is MonsterUnit m) _fightingMonsters.Remove(m); return Task.CompletedTask; });
         skills.Learned.Subscribe(character.RefreshStatsAsync);
         buffs.Changed.Subscribe(skills.RefreshFollowUpsAsync);
         GrantedSkill.Subscribe((s, id) => SkillConfig.Get(_data, id) is { } row && skills.FollowUpStatus(s, row) != null);
@@ -709,7 +706,7 @@ public sealed partial class CombatService : IGameTicker
         Func<bool>? valid = null, int sourceElement = 1, bool directHit = false, bool shared = false)
     {
         var targetRole = target.Role;
-        using var held = await CharacterService.Lock(target);
+        using var held = await CharacterService.LockAsync(target, flush: false); // HP only: no field checkpoint
         if (target.Dead || targetRole == null || !ReferenceEquals(target.Role, targetRole) || target.SceneLoading
             || valid?.Invoke() == false) return null;
         // Owner's decision 2.11, deliberately past 1:1 (the client has no such rule): no damage during a cutscene, at most 120 s.
@@ -737,15 +734,7 @@ public sealed partial class CombatService : IGameTicker
         if (prevented) hp = _character.Stats(target)[2000];
         if (!ReferenceEquals(target.Role, targetRole) || target.SceneLoading || valid?.Invoke() == false) return null;
         target.CurrentHp = hp;
-        if (hp == 0)
-        {
-            lock (_reviveClaims)
-            {
-                target.ReviveDeathSource = RewardSourceId.ProcessRun + "/" + Guid.NewGuid().ToString("N");
-                target.Dead = true;
-                _deathPublications.Add(target);
-            }
-        }
+        if (hp == 0) PlayerRevival.Of(target).Die(target, RewardSourceId.ProcessRun);
         if (hp > 0 && !prevented) KingsGraceTook(target, Math.Max(0, before - hp));
         return (damage, hp, Math.Max(0, before - hp), shieldDamage);
     }
@@ -917,7 +906,7 @@ public sealed partial class CombatService : IGameTicker
     }
 
     private static double? FirstNumber(JsonElement row, string field) =>
-        row.TryGetProperty(field, out var v) && v.ValueKind == JsonValueKind.Array && v.GetArrayLength() > 0 ? GameData.Number(v[0]) : null;
+        row.TryGetField(field, out var v) && v.ValueKind == JsonValueKind.Array && v.GetArrayLength() > 0 ? GameData.Number(v[0]) : null;
 
     private static readonly string[] ElementColumns = ["_iNone", "_iWind", "_iEarth", "_iFire", "_iWater", "_iPoison", "_iHoly", "_iShadow", "_iGhost", "_iUndead"];
 
@@ -942,7 +931,7 @@ public sealed partial class CombatService : IGameTicker
         m.LastCombatMs = Now;
         if ((m.StatusBits & FightBit) != 0) return;
         m.StatusBits |= FightBit;
-        _fightingMonsters.Add(m);
+        _fightingMonsters.ForMap(m.WorldScene).Add(m);
         await _world.ToUnitViewersAsync(m, AoiAttrChange, Status(m.Uid, m.StatusBits));
     }
 
@@ -956,8 +945,7 @@ public sealed partial class CombatService : IGameTicker
     /// <summary>the Dead state to the player and its viewers, the auto-revive countdown.</summary>
     internal async Task PlayerDiesAsync(GameSession p)
     {
-        bool ownsPublication;
-        lock (_reviveClaims) ownsPublication = _deathPublications.Add(p);
+        bool ownsPublication = PlayerRevival.Of(p).ClaimPublication();
         try
         {
             _eventAttacks.Remove(p);
@@ -1008,12 +996,7 @@ public sealed partial class CombatService : IGameTicker
         {
             if (p.Dead || p.Role == null || p.SceneLoading) return;
             p.CurrentHp = 0;
-            lock (_reviveClaims)
-            {
-                p.ReviveDeathSource = RewardSourceId.ProcessRun + "/" + Guid.NewGuid().ToString("N");
-                p.Dead = true;
-                _deathPublications.Add(p);
-            }
+            PlayerRevival.Of(p).Die(p, RewardSourceId.ProcessRun);
         }
         try
         {
@@ -1047,63 +1030,22 @@ public sealed partial class CombatService : IGameTicker
         NotifyType = EntityBase.Types.NotifyType.Base,
     };
 
-    private readonly HashSet<GameSession> _reviveClaims = [];
-    private readonly HashSet<GameSession> _deathPublications = [];
-    private readonly Dictionary<GameSession, TaskCompletionSource> _reviveAvailabilityWaiters = [];
-
-    internal void ReleaseDeathPublication(GameSession p)
-    {
-        TaskCompletionSource? completed;
-        lock (_reviveClaims)
-        {
-            _deathPublications.Remove(p);
-            completed = TakeReviveAvailabilityWaiter(p);
-        }
-        completed?.TrySetResult();
-    }
+    internal static void ReleaseDeathPublication(GameSession p) => PlayerRevival.Of(p).ReleasePublication();
 
     /// <summary>Let an independent scene-return request wait for reserved death publication and any existing revive
     /// claim before attempting recovery. Callers must recheck role/scene ownership and claim synchronously after
     /// awaiting; never wait while owning either reservation (including from a PlayerDied callback).</summary>
-    public Task WaitForReviveAvailabilityAsync(GameSession p)
-    {
-        lock (_reviveClaims)
-        {
-            if (!_deathPublications.Contains(p) && !_reviveClaims.Contains(p)) return Task.CompletedTask;
-            if (!_reviveAvailabilityWaiters.TryGetValue(p, out var pending))
-                _reviveAvailabilityWaiters[p] = pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            return pending.Task;
-        }
-    }
-
-    // Called only under _reviveClaims: publication and a previous revival must both be finished.
-    private TaskCompletionSource? TakeReviveAvailabilityWaiter(GameSession p) =>
-        !_deathPublications.Contains(p) && !_reviveClaims.Contains(p)
-            && _reviveAvailabilityWaiters.Remove(p, out var completed) ? completed : null;
+    public Task WaitForReviveAvailabilityAsync(GameSession p) => PlayerRevival.Of(p).WaitAvailableAsync();
 
     /// <summary>Reserve one dead player's resurrection before any payment or network await.</summary>
-    public bool TryClaimRevive(GameSession p)
-    {
-        lock (_reviveClaims) return p.Dead && !_deathPublications.Contains(p) && _reviveClaims.Add(p);
-    }
+    public bool TryClaimRevive(GameSession p) => PlayerRevival.Of(p).TryClaim(p);
 
-    public void ReleaseReviveClaim(GameSession p)
-    {
-        TaskCompletionSource? completed;
-        lock (_reviveClaims)
-        {
-            _reviveClaims.Remove(p);
-            completed = TakeReviveAvailabilityWaiter(p);
-        }
-        completed?.TrySetResult();
-    }
+    public void ReleaseReviveClaim(GameSession p) => PlayerRevival.Of(p).ReleaseClaim();
 
     /// <summary>Single successful dead-to-alive transition with HP/SP and the cached AOI state set before any send.</summary>
-    public bool CommitReviveClaim(GameSession p, long hpRate = 10000, long spRate = 10000)
-    {
-        lock (_reviveClaims)
+    public bool CommitReviveClaim(GameSession p, long hpRate = 10000, long spRate = 10000) =>
+        PlayerRevival.Of(p).Commit(p, () =>
         {
-            if (!_reviveClaims.Contains(p) || !p.Dead) return false;
             var stats = _character.Stats(p);
             p.CurrentHp = Math.Max(1, stats[AttributeId.MaxHp] * Math.Clamp(hpRate, 0, 10000) / 10000);
             p.CurrentSp = stats[AttributeId.MaxSp] * Math.Clamp(spRate, 0, 10000) / 10000;
@@ -1111,9 +1053,7 @@ public sealed partial class CombatService : IGameTicker
             p.WorldState.ReviveSource = 0;
             p.WorldState.ReviveExpiresMs = 0;
             _character.Refresh(p);
-            return true;
-        }
-    }
+        });
 
     /// <summary>31013: back to life at the map's resurrection point with full HP/SP (ReviveHP/MP 10000).</summary>
     public async Task<bool> ReviveAsync(GameSession p, EntityReliveReq req)
@@ -1170,15 +1110,21 @@ public sealed partial class CombatService : IGameTicker
         await PlayerRevived.InvokeAsync(p);
     }
 
-    public void Tick(GameTime time)
+    public TimeSpan Interval => TimeSpan.Zero;
+
+    public void Tick(GameTime time) => _loop.TickShards(this, time);
+
+    /// <summary>Each loop steps its own sessions every tick: event attacks, auto-attack swings, the fight bit and the
+    /// regeneration phases. The monsters' fight bit is map state, cleared on the world loop's step.</summary>
+    public void Tick(GameTime time, ShardView shard)
     {
         long now = Now;
-        TickEventPvP(now);
-        foreach (var s in _sessions.All())
+        TickEventPvP(now, shard.Sessions);
+        foreach (var s in shard.Sessions)
         {
             if (s.Role == null || s.Progress == null) continue;
             if (s.Combat.SkillObjects.Count > 0)
-                foreach (var unit in s.Combat.SkillObjects.ToArray()) _loop.TrackRuntimeDetached("skill object tick", () => TickSkillObjectAsync(unit));
+                foreach (var unit in s.Combat.SkillObjects.ToArray()) _loop.TrackRuntimeDetached(s, "skill object tick", () => TickSkillObjectAsync(unit));
             if (s.Attack is { } a && !s.Dead && now >= a.NextSwingMs)
             {
                 bool gaveUp = false;
@@ -1193,8 +1139,8 @@ public sealed partial class CombatService : IGameTicker
                 {
                     s.Attack = null;
                     if (s.SkillCast?.Request.SkillId == a.SkillId)
-                        _loop.TrackRuntimeDetached("cast cancellation", () => CancelCastAsync(s, SkillInterruptedInfo.Types.SkillInterruptType.LockerInvalid));
-                    else _loop.TrackRuntimeDetached("skill end send", () => s.SendGameAsync(SkillEnd, new SkillEndNotify
+                        _loop.TrackRuntimeDetached(s, "cast cancellation", () => CancelCastAsync(s, SkillInterruptedInfo.Types.SkillInterruptType.LockerInvalid));
+                    else _loop.TrackRuntimeDetached(s, "skill end send", () => s.SendGameAsync(SkillEnd, new SkillEndNotify
                     {
                         SrcID = s.Role.Id, Type = SkillEndNotify.Types.SkillEndType.Interrupted,
                         InterruptedInfo = new SkillInterruptedInfo { Type = SkillInterruptedInfo.Types.SkillInterruptType.LockerInvalid },
@@ -1204,41 +1150,50 @@ public sealed partial class CombatService : IGameTicker
                 {
                     _character.ReuseStatsInThisWork(s);
                     a.NextSwingMs = NextSwing(a.NextSwingMs, now, SkillMs(s, row));
-                    _loop.TrackRuntimeDetached("combat swing", () => SwingAsync(s, a.Target, a.SkillId, ++_sessionIds));
+                    _loop.TrackRuntimeDetached(s, "combat swing", () => SwingAsync(s, a.Target, a.SkillId, ++_sessionIds));
                 }
             }
             if ((s.StatusBits & FightBit) != 0 && now - s.Combat.LastCombatMs > OutOfCombatMs)
             {
                 s.StatusBits &= ~FightBit;
-                _loop.TrackRuntimeDetached("combat status send", () => ToPlayerAndViewersAsync(s, AoiAttrChange, Status(s.Role.Id, s.StatusBits)));
+                _loop.TrackRuntimeDetached(s, "combat status send", () => ToPlayerAndViewersAsync(s, AoiAttrChange, Status(s.Role.Id, s.StatusBits)));
             }
         }
-        if (_fightingMonsters.Count > 0)
-            foreach (var m in _fightingMonsters.Where(m => (m.StatusBits & FightBit) == 0 || now - m.LastCombatMs > OutOfCombatMs).ToArray())
+        var fighting = _fightingMonsters[shard.Shard];
+        if (fighting.Count > 0)
+            foreach (var m in fighting.Where(m => m.Removed || (m.StatusBits & FightBit) == 0 || now - m.LastCombatMs > OutOfCombatMs).ToArray())
             {
-                _fightingMonsters.Remove(m);
-                if ((m.StatusBits & FightBit) == 0) continue;
+                fighting.Remove(m);
+                if (m.Removed || (m.StatusBits & FightBit) == 0) continue;
                 m.StatusBits &= ~FightBit;
-                _loop.TrackRuntimeDetached("monster status send", () => _world.ToUnitViewersAsync(m, AoiAttrChange, Status(m.Uid, m.StatusBits)));
+                _loop.TrackRuntimeDetached(m.WorldScene, "monster status send", () => _world.ToUnitViewersAsync(m, AoiAttrChange, Status(m.Uid, m.StatusBits)));
             }
-        // Every role still regenerates once per AutoRecoverInterval, but in its own phase (role id slot), so one
-        // tick no longer computes every online stat sheet at once (150 roles = a 116 ms tick every 5 s).
+        TickRegen(now, shard.Sessions);
+    }
+
+    /// <summary>
+    /// Every role regenerates once per AutoRecoverInterval, but in its own phase (role id slot), so one tick does not
+    /// compute every online stat sheet at once (150 roles = a 116 ms tick every 5 s). The last phase slot served is the
+    /// role's own (<see cref="SessionCombatState.RegenSlot"/>): a late tick still serves a skipped phase, and a move to a
+    /// loop whose clock is a slot ahead or behind neither skips nor doubles a cycle.
+    /// </summary>
+    private void TickRegen(long now, IReadOnlyList<GameSession> sessions)
+    {
         long slot = now / GameLoop.TickInterval.Milliseconds;
-        if (slot != _regenSlot)
+        foreach (var s in sessions)
         {
-            long slots = RegenIntervalMs / GameLoop.TickInterval.Milliseconds;
-            // A late tick also serves the phases it skipped, so no role misses a cycle.
-            long first = _regenSlot < 0 ? slot : Math.Max(_regenSlot + 1, slot - slots + 1);
-            _regenSlot = slot;
-            foreach (var s in _sessions.All())
-                if (s.Role != null)
-                {
-                    long phase = (s.Role.Id % slots + slots) % slots;
-                    for (long k = first; k <= slot; k++)
-                        if (k % slots == phase) { _loop.TrackRuntimeDetached("combat regeneration", () => RegenAsync(s)); break; }
-                }
+            if (s.Role == null || Bots.BotBrain.Sleeps(s)) continue;
+            long served = s.Combat.RegenSlot;
+            bool due = RegenDue(s.Role.Id, slot, ref served);
+            s.Combat.RegenSlot = served;
+            if (due) _loop.TrackRuntimeDetached(s, "combat regeneration", () => RegenAsync(s));
         }
     }
+
+    /// <summary>Whether the role's phase came due since <paramref name="served"/> (MinValue: first seen now, due only
+    /// if this is its phase slot); a due phase becomes the served one.</summary>
+    internal static bool RegenDue(long roleId, long slot, ref long served)
+        => SessionPhases.Due(roleId, RegenIntervalMs / GameLoop.TickInterval.Milliseconds, slot, ref served);
 
     /// <summary>
     /// HP/SP regeneration every 5 s, in combat too: FinalReHp = ReHP + MaxHP × per_rehp (117/118, inferred formula).
@@ -1249,7 +1204,7 @@ public sealed partial class CombatService : IGameTicker
     internal async Task RegenAsync(GameSession s)
     {
         if (s.Role == null || s.Progress == null) return;
-        using var held = await CharacterService.Lock(s);
+        using var held = await CharacterService.LockAsync(s, flush: false); // runtime HP/SP only: no field checkpoint
         if (s.Role == null || s.Progress == null || s.Dead || Now < s.NoRegenUntilMs) return;
         if (s.CurrentHp == null && s.CurrentSp == null) return; // unset = full (CharacterService.Stats): nothing to restore
         _character.ReuseStatsInThisWork(s); // the sheet here and SetHpSpAsync's two reads before and after: one build

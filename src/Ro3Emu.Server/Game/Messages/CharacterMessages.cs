@@ -82,19 +82,19 @@ public sealed class CharacterMessages(
     private void MapEmojiAndGuides(MessageRoutes routes)
     {
         // Emotes and sitting (EmojiService).
-        routes.Map<EmojiStartPlayReq>(EmojiService.StartPlay, "emoji", RouteAdmission.Default, emoji.StartAsync);
-        routes.Map(EmojiService.StopPlay, "emoji", RouteAdmission.Default, emoji.StopAsync);
+        routes.Map<EmojiStartPlayReq>(EmojiService.StartPlay, "emoji", RouteAdmission.Role, emoji.StartAsync);
+        routes.Map(EmojiService.StopPlay, "emoji", RouteAdmission.Role, emoji.StopAsync);
         routes.Map<SetIdleEmojiReq>(EmojiService.SetIdle, "emoji", RouteAdmission.Role, emoji.SetIdleAsync);
         routes.Map<AddEmojiCollectionReq>(EmojiService.AddCollection, "emoji", RouteAdmission.Role,
             (session, req) => emoji.CollectionAsync(session, req.EmojiId, add: true));
         routes.Map<DelEmojiCollectionReq>(EmojiService.DelCollection, "emoji", RouteAdmission.Role,
             (session, req) => emoji.CollectionAsync(session, req.EmojiId, add: false));
-        routes.Map<EmojiInviteReq>(EmojiService.Invite, "emoji", RouteAdmission.Default, emoji.InviteAsync);
-        routes.Map<EmojiInviteAcceptReq>(EmojiService.Accept, "emoji", RouteAdmission.Default, emoji.AcceptAsync);
-        routes.Map<EmojiInviteRefuseReq>(EmojiService.Refuse, "emoji", RouteAdmission.Default, emoji.RefuseAsync);
+        routes.Map<EmojiInviteReq>(EmojiService.Invite, "emoji", RouteAdmission.Role, emoji.InviteAsync);
+        routes.Map<EmojiInviteAcceptReq>(EmojiService.Accept, "emoji", RouteAdmission.Role, emoji.AcceptAsync);
+        routes.Map<EmojiInviteRefuseReq>(EmojiService.Refuse, "emoji", RouteAdmission.Role, emoji.RefuseAsync);
         // The Survivor emote wheel (43304 edits it, 83304 plays one of it in the match).
-        routes.Map<DungeonEmojiInstallReq>(EmojiService.DungeonEmojiInstall, "emoji", RouteAdmission.Default, emoji.InstallDungeonEmojiAsync);
-        routes.Map<DungeonModuleEmojiPlayReq>(TimedBattleService.EmojiPlay, "timedBattles", RouteAdmission.Default,
+        routes.Map<DungeonEmojiInstallReq>(EmojiService.DungeonEmojiInstall, "emoji", RouteAdmission.Role, emoji.InstallDungeonEmojiAsync);
+        routes.Map<DungeonModuleEmojiPlayReq>(TimedBattleService.EmojiPlay, "timedBattles", RouteAdmission.Economic,
             (session, req) => timedBattles.PlayEmojiAsync(session, req.EmojiId,
                 id => emoji.Wheel(session).Contains(id) && emoji.WheelEmoji(session, id)));
         // Achievements / Trophy (AchievementService). 76004 share has no client sender: unrouted.
@@ -102,8 +102,8 @@ public sealed class CharacterMessages(
         routes.Map<GetAchievementPointRewardReq>(AchievementService.GetPointReward, "achievements", RouteAdmission.Role, achievements.ClaimTierAsync);
         routes.Map(AchievementService.UpdateHintLevel, "achievements", RouteAdmission.Role, achievements.HintSeenAsync);
         routes.Map<GetAchievementAllRewardReq>(AchievementService.GetAllReward, "achievements", RouteAdmission.Role, achievements.ClaimAllAsync);
-        routes.Map<UpdateGuideReq>(GuideService.UpdateGuide, "guides", RouteAdmission.Default, guides.UpdateAsync);
-        routes.Map<ClientCompleteGuideReq>(GuideService.CompleteGuide, "guides", RouteAdmission.Default, async (session, guideReq) =>
+        routes.Map<UpdateGuideReq>(GuideService.UpdateGuide, "guides", RouteAdmission.Role, guides.UpdateAsync);
+        routes.Map<ClientCompleteGuideReq>(GuideService.CompleteGuide, "guides", RouteAdmission.Role, async (session, guideReq) =>
         {
             await guides.CompleteAsync(session, guideReq);
             await tasks.OnGuideCompleteAsync(session, guideReq.GuildId);

@@ -77,20 +77,20 @@ public sealed class ActivitiesMessages(
         routes.Map<NewActivityGetRewardCommonReq>(NewActivityService.GetReward, "activities", RouteAdmission.Default, activities.ClaimAsync);
         routes.Map<CommonActivityReq>(NewActivityService.Common, "activities", RouteAdmission.Default, activities.CommonAsync);
         routes.Map<CreateOrderReq>(NewActivityService.CreateOrder, "activities", RouteAdmission.Default, activities.CreateOrderAsync);
-        routes.Map<PayResultReq>(NewActivityService.PayResult, "activities", RouteAdmission.Default, activities.PayResultAsync);
-        routes.Map(NewActivityService.FirstRechargeAward, "activities", RouteAdmission.Default, activities.FirstRechargeAwardsAsync);
-        routes.Map(NewActivityService.FirstRechargeUpdate, "activities", RouteAdmission.Default, _ => { });
+        routes.Map<PayResultReq>(NewActivityService.PayResult, "activities", RouteAdmission.Role, activities.PayResultAsync);
+        routes.Map(NewActivityService.FirstRechargeAward, "activities", RouteAdmission.Role, activities.FirstRechargeAwardsAsync);
+        routes.Map(NewActivityService.FirstRechargeUpdate, "activities", RouteAdmission.Role, _ => { });
         routes.Map<GetThreeDayLevelAwardReq>(NewActivityService.LevelAward, "activities", RouteAdmission.Default, activities.LevelAwardAsync);
         routes.Map<GetThreeDayFunctionPreviewAwardReq>(NewActivityService.FunctionPreviewAward, "activities", RouteAdmission.Default, activities.FunctionPreviewAsync);
-        routes.Map<NewActivityPreSubmitItemReq>(NewActivityService.PreSubmit, "activities", RouteAdmission.Default, activities.PreSubmitAsync);
-        routes.Map<NewActivityPreGetDataReq>(NewActivityService.PreGetData, "activities", RouteAdmission.Default, activities.PreGetDataAsync);
-        routes.Map<NewActivityPreReceiveRewardReq>(NewActivityService.PreReceive, "activities", RouteAdmission.Default, activities.PreReceiveAsync);
-        routes.Map<NewActivityFragmentGatherAskReq>(NewActivityService.FragmentAsk, "activities", RouteAdmission.Default, activities.FragmentAskAsync);
+        routes.Map<NewActivityPreSubmitItemReq>(NewActivityService.PreSubmit, "activities", RouteAdmission.Role, activities.PreSubmitAsync);
+        routes.Map<NewActivityPreGetDataReq>(NewActivityService.PreGetData, "activities", RouteAdmission.Role, activities.PreGetDataAsync);
+        routes.Map<NewActivityPreReceiveRewardReq>(NewActivityService.PreReceive, "activities", RouteAdmission.Role, activities.PreReceiveAsync);
+        routes.Map<NewActivityFragmentGatherAskReq>(NewActivityService.FragmentAsk, "activities", RouteAdmission.Role, activities.FragmentAskAsync);
         routes.Map<NewActivityFragmentGatherSendReq>(NewActivityService.FragmentSend, "activities", RouteAdmission.Default, activities.FragmentSendAsync);
-        routes.Map<NewActivityFragmentGatherCraftReq>(NewActivityService.FragmentCraft, "activities", RouteAdmission.Default, activities.FragmentCraftAsync);
-        routes.Map<NewActivityFragmentGatherProgressReq>(NewActivityService.FragmentProgress, "activities", RouteAdmission.Default, activities.FragmentProgressAsync);
+        routes.Map<NewActivityFragmentGatherCraftReq>(NewActivityService.FragmentCraft, "activities", RouteAdmission.Role, activities.FragmentCraftAsync);
+        routes.Map<NewActivityFragmentGatherProgressReq>(NewActivityService.FragmentProgress, "activities", RouteAdmission.Role, activities.FragmentProgressAsync);
         routes.Map<NewActivityFragmentGatherAskFinishedReq>(NewActivityService.FragmentAskFinished, "activities", RouteAdmission.Default, activities.FragmentAskFinishedAsync);
-        routes.Map<WorldExplorationFillPhaseNodeReq>(NewActivityService.WorldFill, "activities", RouteAdmission.Default, activities.WorldFillAsync);
+        routes.Map<WorldExplorationFillPhaseNodeReq>(NewActivityService.WorldFill, "activities", RouteAdmission.Role, activities.WorldFillAsync);
         routes.Map<LotteryReq>(LotteryService.DrawRequest, "lottery", RouteAdmission.Economic, lottery.DrawAsync);
         routes.Map(TrainingService.ChallengeMode, "training", RouteAdmission.Economic, s => training.ModeAsync(s, true));
         routes.Map<TrainingAimAwardReq>(TrainingService.AimAward, "training", RouteAdmission.Economic, training.ClaimAsync);
@@ -126,54 +126,59 @@ public sealed class ActivitiesMessages(
                 await dungeonMatches.ReadyAsync(session, matchReady);
             else await timedBattles.ReadyAsync(session, matchReady);
         });
-        routes.Map<MatchReadyReminderReq>(DungeonMatchService.Reminder, "dungeonMatches", RouteAdmission.Default, dungeonMatches.RemindAsync);
+        routes.Map<MatchReadyReminderReq>(DungeonMatchService.Reminder, "dungeonMatches", RouteAdmission.Role, dungeonMatches.RemindAsync);
         routes.Map<DragonIslandClaimRankRewardReq>(TimedBattleService.DragonClaim, "timedBattles", RouteAdmission.Default, timedBattles.ClaimDragonAsync);
-        routes.Map<SelectRoleCareerReq>(TimedBattleService.SelectCareer, "timedBattles", RouteAdmission.Default, timedBattles.SelectCareerAsync);
-        routes.Map<SelectRolePositionReq>(TimedBattleService.SelectPosition, "timedBattles", RouteAdmission.Default, timedBattles.SelectPositionAsync);
-        routes.Map<InsertChickenItemReq>(TimedBattleService.InsertItem, "timedBattles", RouteAdmission.Default, timedBattles.InsertAsync);
-        routes.Map<UseChickenItemReq>(TimedBattleService.UseItem, "timedBattles", RouteAdmission.Default, timedBattles.UseAsync);
-        routes.Map<DiscardChickenItemReq>(TimedBattleService.DiscardItem, "timedBattles", RouteAdmission.Default, timedBattles.DiscardAsync);
-        routes.Map<PickUpChickenItemReq>(TimedBattleService.PickupItem, "timedBattles", RouteAdmission.Default, timedBattles.PickupAsync);
-        routes.Map<PickUpAllChickenItemReq>(TimedBattleService.PickupAll, "timedBattles", RouteAdmission.Default, timedBattles.PickupAllAsync);
-        routes.Map(TimedBattleService.ForceDead, "timedBattles", RouteAdmission.Default, timedBattles.ForceDeadAsync);
-        routes.Map(TimedBattleService.StartRevive, "timedBattles", RouteAdmission.Default, timedBattles.StartReviveAsync);
-        routes.Map<ChickenRelifeReq>(TimedBattleService.Relife, "timedBattles", RouteAdmission.Default, timedBattles.RelifeAsync);
-        routes.Map<ChickenRelifeOtherReq>(TimedBattleService.RelifeOther, "timedBattles", RouteAdmission.Default, timedBattles.RelifeOtherAsync);
-        routes.Map<ChickenItemUpgradeReq>(TimedBattleService.ItemUpgrade, "timedBattles", RouteAdmission.Default, timedBattles.UpgradeAsync);
-        routes.Map(TimedBattleService.ItemUpgradeAll, "timedBattles", RouteAdmission.Default, timedBattles.UpgradeAllAsync);
-        routes.Map<AdventureEventSelectReq>(TimedBattleService.AdventureSelect, "timedBattles", RouteAdmission.Default, timedBattles.SelectAdventureAsync);
-        routes.Map<AdventureRefreshReq>(TimedBattleService.AdventureRefresh, "timedBattles", RouteAdmission.Default, timedBattles.RefreshAdventureAsync);
-        routes.Map<SelectFollowReq>(TimedBattleService.SelectFollow, "timedBattles", RouteAdmission.Default, timedBattles.SelectFollowAsync);
-        routes.Map<ChickenChangeWatchPlayerReq>(TimedBattleService.ChangeWatch, "timedBattles", RouteAdmission.Default, timedBattles.ChangeWatchAsync);
-        routes.Map<ChickenOpenPanelReq>(TimedBattleService.OpenPanel, "timedBattles", RouteAdmission.Default, timedBattles.OpenPanelAsync);
+        // The Survivor match requests reserve the match and its participants themselves (RunMatchTransitionAsync) and
+        // re-check inside that the match is still live (ChickenBattleService.Live); nothing here leaves the scene.
+        routes.Map<SelectRoleCareerReq>(TimedBattleService.SelectCareer, "timedBattles", RouteAdmission.Economic, timedBattles.SelectCareerAsync);
+        routes.Map<SelectRolePositionReq>(TimedBattleService.SelectPosition, "timedBattles", RouteAdmission.Economic, timedBattles.SelectPositionAsync);
+        routes.Map<InsertChickenItemReq>(TimedBattleService.InsertItem, "timedBattles", RouteAdmission.Economic, timedBattles.InsertAsync);
+        routes.Map<UseChickenItemReq>(TimedBattleService.UseItem, "timedBattles", RouteAdmission.Economic, timedBattles.UseAsync);
+        routes.Map<DiscardChickenItemReq>(TimedBattleService.DiscardItem, "timedBattles", RouteAdmission.Economic, timedBattles.DiscardAsync);
+        routes.Map<PickUpChickenItemReq>(TimedBattleService.PickupItem, "timedBattles", RouteAdmission.Economic, timedBattles.PickupAsync);
+        routes.Map<PickUpAllChickenItemReq>(TimedBattleService.PickupAll, "timedBattles", RouteAdmission.Economic, timedBattles.PickupAllAsync);
+        routes.Map(TimedBattleService.ForceDead, "timedBattles", RouteAdmission.Economic, timedBattles.ForceDeadAsync);
+        routes.Map(TimedBattleService.StartRevive, "timedBattles", RouteAdmission.Economic, timedBattles.StartReviveAsync);
+        routes.Map<ChickenRelifeReq>(TimedBattleService.Relife, "timedBattles", RouteAdmission.Economic, timedBattles.RelifeAsync);
+        routes.Map<ChickenRelifeOtherReq>(TimedBattleService.RelifeOther, "timedBattles", RouteAdmission.Economic, timedBattles.RelifeOtherAsync);
+        routes.Map<ChickenItemUpgradeReq>(TimedBattleService.ItemUpgrade, "timedBattles", RouteAdmission.Economic, timedBattles.UpgradeAsync);
+        routes.Map(TimedBattleService.ItemUpgradeAll, "timedBattles", RouteAdmission.Economic, timedBattles.UpgradeAllAsync);
+        routes.Map<AdventureEventSelectReq>(TimedBattleService.AdventureSelect, "timedBattles", RouteAdmission.Economic, timedBattles.SelectAdventureAsync);
+        routes.Map<AdventureRefreshReq>(TimedBattleService.AdventureRefresh, "timedBattles", RouteAdmission.Economic, timedBattles.RefreshAdventureAsync);
+        routes.Map<SelectFollowReq>(TimedBattleService.SelectFollow, "timedBattles", RouteAdmission.Economic, timedBattles.SelectFollowAsync);
+        routes.Map<ChickenChangeWatchPlayerReq>(TimedBattleService.ChangeWatch, "timedBattles", RouteAdmission.Economic, timedBattles.ChangeWatchAsync);
+        routes.Map<ChickenOpenPanelReq>(TimedBattleService.OpenPanel, "timedBattles", RouteAdmission.Economic, timedBattles.OpenPanelAsync);
         routes.Map<HiddenTreasureRoundInfoReq>(TimedBattleService.OnePieceInfo, "timedBattles", RouteAdmission.Default, timedBattles.OnePieceInfoAsync);
     }
 
     private void MapDailyAndDungeons(MessageRoutes routes)
     {
-        routes.Map<TeamConfirmRemindersReq>(DungeonService.ConfirmReminder, "dungeons", RouteAdmission.Default, async (session, remind) =>
+        routes.Map<TeamConfirmRemindersReq>(DungeonService.ConfirmReminder, "dungeons", RouteAdmission.Role, async (session, remind) =>
         {
             if (!await timedBattles.TryRemindRiftAsync(session, remind)) await dungeons.RemindAsync(session, remind);
         });
-        routes.Map<CommonDailyActivityReq>(DailyActivityService.RingAccept, "festival", RouteAdmission.Default, async (session, dailyRequest) =>
+        // 43504 multiplexes four requests. The Rainbow Koi bet reserves its own round and daily projection (economic,
+        // FestivalService.IsOwnerRequest); the guild hunting query, the casual sign-up and the ring accept only touch
+        // the sender.
+        routes.Map<CommonDailyActivityReq>(DailyActivityService.RingAccept, "festival", RouteAdmission.Role, async (session, dailyRequest) =>
         {
             if (dailyRequest.RainbowKoiBet != null) await festival.BetAsync(session, dailyRequest);
             else if (dailyRequest.GveHuntingQueryResult != null) await hunting.QueryResultAsync(session, dailyRequest);
             else if (dailyRequest.CasualBattleSignUp != null) await casual.SignUpAsync(session, dailyRequest);
             else await daily.AcceptRingAsync(session, dailyRequest);
         });
-        routes.Map<StageRewardGainReq>(DailyActivityService.StageGain, "daily", RouteAdmission.Default, daily.ClaimAsync);
-        routes.Map<StageRewardBatchGainReq>(DailyActivityService.StageBatchGain, "daily", RouteAdmission.Default, daily.BatchClaimAsync);
+        routes.Map<StageRewardGainReq>(DailyActivityService.StageGain, "daily", RouteAdmission.Role, daily.ClaimAsync);
+        routes.Map<StageRewardBatchGainReq>(DailyActivityService.StageBatchGain, "daily", RouteAdmission.Role, daily.BatchClaimAsync);
         routes.Map<FirstHeartGetTaskRewardReq>(FirstHeartService.GetTaskReward, "firstHeart", RouteAdmission.Economic, firstHeart.ClaimTaskAsync);
         routes.Map<FirstHeartGetScoreRewardReq>(FirstHeartService.GetScoreReward, "firstHeart", RouteAdmission.Economic, firstHeart.ClaimScoreAsync);
         routes.Map<AreaConcurGainMonsterAwardReq>(MonsterHuntService.GainMonsterAward, "monsterHunt", RouteAdmission.Economic, monsterHunt.ClaimMonsterAsync);
         routes.Map<AreaConcurGainAreaAwardReq>(MonsterHuntService.GainAreaAward, "monsterHunt", RouteAdmission.Economic, monsterHunt.ClaimAreaAsync);
-        routes.Map<FlyingDragonStartProduceReq>(FlyingDragonService.Start, "flyingDragon", RouteAdmission.Default, dragon.StartAsync);
-        routes.Map(FlyingDragonService.Assist, "flyingDragon", RouteAdmission.Default, dragon.AssistAsync);
-        routes.Map(FlyingDragonService.Query, "flyingDragon", RouteAdmission.Default, dragon.QueryAsync);
-        routes.Map(FlyingDragonService.Accelerate, "flyingDragon", RouteAdmission.Default, dragon.AccelerateAsync);
-        routes.Map(FlyingDragonService.Complete, "flyingDragon", RouteAdmission.Default, dragon.CompleteAsync);
-        routes.Map(FlyingDragonService.ThumbsUp, "flyingDragon", RouteAdmission.Default, dragon.ThumbsUpAsync);
+        routes.Map<FlyingDragonStartProduceReq>(FlyingDragonService.Start, "flyingDragon", RouteAdmission.Economic, dragon.StartAsync);
+        routes.Map(FlyingDragonService.Assist, "flyingDragon", RouteAdmission.Economic, dragon.AssistAsync);
+        routes.Map(FlyingDragonService.Query, "flyingDragon", RouteAdmission.Role, dragon.QueryAsync);
+        routes.Map(FlyingDragonService.Accelerate, "flyingDragon", RouteAdmission.Economic, dragon.AccelerateAsync);
+        routes.Map(FlyingDragonService.Complete, "flyingDragon", RouteAdmission.Economic, dragon.CompleteAsync);
+        routes.Map(FlyingDragonService.ThumbsUp, "flyingDragon", RouteAdmission.Economic, dragon.ThumbsUpAsync);
         routes.Map<HeroicSpiritChallengeReq>(ValhallaService.Challenge, "valhalla", RouteAdmission.Role, valhalla.ChallengeAsync);
         routes.Map(ValhallaService.Pray, "valhalla", RouteAdmission.Economic, valhalla.PrayAsync);
         routes.Map<ConfirmTeamDungeonReq>(DungeonService.Confirm, "dungeons", RouteAdmission.Default, async (session, confirm) =>
@@ -195,12 +200,12 @@ public sealed class ActivitiesMessages(
         routes.Map<QueryHallOfFameInfoReq>(DungeonService.HallOfFame, "dungeons", RouteAdmission.Role, dungeons.HallOfFameAsync);
         routes.Map<MultiDungeonMarkSacredBlessingsReq>(DungeonService.MarkBlessings, "dungeons", RouteAdmission.Role, dungeons.MarkBlessingsAsync);
         routes.Map<MultiDungeonClaimHonorAwardReq>(DungeonService.ClaimHonor, "dungeons", RouteAdmission.Economic, dungeons.ClaimHonorAsync);
-        routes.Map<DungeonTeamTransferReq>(CasualBattleService.Transfer, "dungeons", RouteAdmission.Default, casual.TransferAsync);
-        routes.Map<DungeonTeamFollowReq>(CasualBattleService.Follow, "dungeons", RouteAdmission.Default, casual.FollowAsync);
-        routes.Map<DungeonTeamSwapPositionReq>(CasualBattleService.SwapPosition, "dungeons", RouteAdmission.Default, casual.SwapPositionAsync);
-        routes.Map<DungeonTeamSetFlagReq>(CasualBattleService.SetFlag, "dungeons", RouteAdmission.Default, casual.SetFlagAsync);
-        routes.Map<DungeonTeamRallyReq>(CasualBattleService.Rally, "dungeons", RouteAdmission.Default, casual.RallyAsync);
-        routes.Map<DungeonTeamRallyReplyReq>(CasualBattleService.RallyReply, "dungeons", RouteAdmission.Default, casual.RallyReplyAsync);
+        routes.Map<DungeonTeamTransferReq>(CasualBattleService.Transfer, "dungeons", RouteAdmission.Role, casual.TransferAsync);
+        routes.Map<DungeonTeamFollowReq>(CasualBattleService.Follow, "dungeons", RouteAdmission.Role, casual.FollowAsync);
+        routes.Map<DungeonTeamSwapPositionReq>(CasualBattleService.SwapPosition, "dungeons", RouteAdmission.Role, casual.SwapPositionAsync);
+        routes.Map<DungeonTeamSetFlagReq>(CasualBattleService.SetFlag, "dungeons", RouteAdmission.Role, casual.SetFlagAsync);
+        routes.Map<DungeonTeamRallyReq>(CasualBattleService.Rally, "dungeons", RouteAdmission.Role, casual.RallyAsync);
+        routes.Map<DungeonTeamRallyReplyReq>(CasualBattleService.RallyReply, "dungeons", RouteAdmission.Role, casual.RallyReplyAsync);
         routes.Map<MultiDungeonPraiseReq>(PraiseService.Praise, "praise", RouteAdmission.Role, praise.PraiseAsync);
         routes.Map<DungeonModuleButtonReq>(DungeonService.ModuleButton, "dungeons", RouteAdmission.Default, dungeons.ModuleButtonAsync);
     }
@@ -213,12 +218,12 @@ public sealed class ActivitiesMessages(
         routes.Map<QueryClimbTowerFirstPassRangeReq>(TowerService.FirstPassRange, "tower", RouteAdmission.Role, tower.FirstPassRangeAsync);
         routes.Map(TowerService.ClaimFirstPass, "tower", RouteAdmission.Role, tower.ClaimFirstPassAsync);
         routes.Map<SetAutoBattleReq>(WildAfkService.SetAutoBattle, "afk", RouteAdmission.Role, (s, req) => afk.SetAutoBattleAsync(s, req.IsAutoBattle));
-        routes.Map(WildAfkService.Info, "afk", RouteAdmission.Default, afk.InfoAsync);
-        routes.Map<SetMonsterCollectionReq>(WildAfkService.Collection, "afk", RouteAdmission.Default, afk.CollectAsync);
-        routes.Map(WildAfkService.Start, "afk", RouteAdmission.Default, s => afk.ToggleAsync(s, true));
-        routes.Map(WildAfkService.Pause, "afk", RouteAdmission.Default, s => afk.ToggleAsync(s, false));
-        routes.Map<SetHighMagnificationReq>(WildAfkService.Magnification, "afk", RouteAdmission.Default, (s, req) => afk.ToggleAsync(s, req.Status, legacy: true));
-        routes.Map(WildAfkService.Snapshot, "afk", RouteAdmission.Default, afk.SnapshotAsync);
+        routes.Map(WildAfkService.Info, "afk", RouteAdmission.Role, afk.InfoAsync);
+        routes.Map<SetMonsterCollectionReq>(WildAfkService.Collection, "afk", RouteAdmission.Role, afk.CollectAsync);
+        routes.Map(WildAfkService.Start, "afk", RouteAdmission.Role, s => afk.ToggleAsync(s, true));
+        routes.Map(WildAfkService.Pause, "afk", RouteAdmission.Role, s => afk.ToggleAsync(s, false));
+        routes.Map<SetHighMagnificationReq>(WildAfkService.Magnification, "afk", RouteAdmission.Role, (s, req) => afk.ToggleAsync(s, req.Status, legacy: true));
+        routes.Map(WildAfkService.Snapshot, "afk", RouteAdmission.Role, afk.SnapshotAsync);
     }
 
     // Shared match packets retain legacy admission if either end belongs to an unconverted dungeon family.

@@ -17,11 +17,18 @@ internal sealed partial class BotBrain
     private const float FarmRadius = 30f;
     /// <summary>How far from the anchor a target may be chased (LC_AutoAttackAutoState._isTargetInChaseArea: radius + 5).</summary>
     private const float ChaseArea = FarmRadius + 5f;
-    /// <summary>A fight on one target this long ends in a new search (inferred: a monster it cannot hurt or reach).</summary>
-    private static readonly TimeSpan GiveUp = TimeSpan.FromSeconds(45);
+    /// <summary>A fight whose target's HP has not dropped this long ends in a new search (inferred: a monster it cannot hurt
+    /// or reach). A strong monster fought down slowly is kept.</summary>
+    private static readonly TimeSpan GiveUp = TimeSpan.FromSeconds(20);
+    /// <summary>How long a cast waits for its reply before the next one (LC_AutoAttack_Config CastSkillRspWaitTime 0.5 s).</summary>
+    private static readonly TimeSpan CastReply = TimeSpan.FromMilliseconds(500);
+    /// <summary>Fighting bots decide about every 0.3 s (6 ticks), between the client's 0.1 s request spacing and its 0.5 s
+    /// reply wait (inferred); every other bot keeps its 0.85 s turn.</summary>
+    private const int FightPhases = 6;
+    private BotSkills? _skillsCache;
+    private BotSkills Skills => _skillsCache ??= new BotSkills(services.Data, services.Casting);
     /// <summary>Kept inside the server's own reach check (SkillCastingService: range + body + 0.5 m).</summary>
     private const float ReachMargin = 0.3f;
-    private readonly List<WorldUnit> _near = [];
 
     private void Farm(GameSession bot, BotMind mind, TimeSpan now)
     {
@@ -56,7 +63,7 @@ internal sealed partial class BotBrain
     private void RouseFarmer(GameSession bot, BotMind mind, TimeSpan now)
     {
         EndEmote(bot);
-        mind.NextBreak = now + TimeSpan.FromMinutes(10 + _random.NextDouble() * 15);
+        mind.NextBreak = now + TimeSpan.FromMinutes(10 + Random.Shared.NextDouble() * 15);
         if (bot.Dead) { Fallen(bot, mind, now); return; }
         mind.State = BotMind.Phase.Waiting; // awake before the requests below run (Send drops those of a sleeping bot)
         Send(bot, WildAfkService.SetAutoBattle, new SetAutoBattleReq { IsAutoBattle = true });
@@ -81,7 +88,7 @@ internal sealed partial class BotBrain
         if (now >= mind.NextBreak && target == null && (bot.StatusBits & CombatService.FightBit) == 0)
         {
             // A player on auto battle also stops now and then (inferred, our own rhythm): a sit of one to three minutes.
-            mind.NextBreak = now + TimeSpan.FromMinutes(10 + _random.NextDouble() * 15);
+            mind.NextBreak = now + TimeSpan.FromMinutes(10 + Random.Shared.NextDouble() * 15);
             Emote(bot, Meditate);
             Wait(mind, now, 60, 180);
             return;
@@ -89,11 +96,12 @@ internal sealed partial class BotBrain
         if (target == null)
         {
             // LC_AutoAttack_SeekSubState._tryPatrolRoamMove: a point on the radius round the anchor.
-            float angle = (float)(_random.NextDouble() * Math.Tau);
+            float angle = (float)(Random.Shared.NextDouble() * Math.Tau);
             StartPathTo(bot, mind, now, mind.Anchor!.X + MathF.Sin(angle) * FarmRadius, mind.Anchor.Z + MathF.Cos(angle) * FarmRadius);
             return;
         }
         mind.Target = target;
+        mind.TargetHp = 0;
         mind.FightSince = now;
         if (InReach(bot, bot.Position.X, bot.Position.Z, target)) Attack(bot, mind, target);
         else StartPathTo(bot, mind, now, target.X, target.Z);
@@ -101,38 +109,109 @@ internal sealed partial class BotBrain
 
     /// <summary>
     /// LC_AutoAttackHelper.PickBestTarget: the nearest monster fighting this bot, else the nearest at full HP, else the
-    /// nearest damaged one, within the search radius and the chase area round the anchor.
+    /// nearest damaged one, within the search radius and the chase area round the anchor; one below the bot's hunting band
+    /// counts as farther (<see cref="Remoteness"/>).
     /// </summary>
     private MonsterUnit? PickTarget(GameSession bot, BotMind mind)
     {
-        _near.Clear();
-        services.Aoi.Map(bot.WorldScene).CollectNear(bot.Position.X, bot.Position.Z, FarmRadius, _near);
+        Here.Near.Clear();
+        services.Aoi.Map(bot.WorldScene).CollectNear(bot.Position.X, bot.Position.Z, FarmRadius, Here.Near);
         MonsterUnit? hunting = null, fresh = null, damaged = null;
         float hunt = float.MaxValue, full = float.MaxValue, hurt = float.MaxValue;
-        foreach (var unit in _near)
+        foreach (var unit in Here.Near)
         {
-            if (unit is not MonsterUnit m || !Alive(bot, m) || !InChaseArea(mind, m) || !services.Combat.CanHitMonster(bot, m)) continue;
-            float d = Distance(m.X, m.Z, bot.Position.X, bot.Position.Z);
+            if (unit is not MonsterUnit m || !Huntable(bot, m) || !Alive(bot, m) || !InChaseArea(mind, m) || !services.Combat.CanHitMonster(bot, m)) continue;
+            float d = Distance(m.X, m.Z, bot.Position.X, bot.Position.Z) + Remoteness(bot, m);
             if (m.Target == bot) { if (d < hunt) (hunting, hunt) = (m, d); }
             else if (m.Hp >= m.Template.MaxHp) { if (d < full) (fresh, full) = (m, d); }
             else if (d < hurt) (damaged, hurt) = (m, d);
         }
-        _near.Clear();
+        Here.Near.Clear();
         return hunting ?? fresh ?? damaged;
     }
+
+    /// <summary>
+    /// A monster a farmer picks: an ordinary one (never a field boss or MVP, MonsterTemplate.IsBoss) at most
+    /// <see cref="BotPopulation.HuntAbove"/> levels above its own and within the farming levels (<see cref="BotPopulation.TopLevel"/>),
+    /// as a player sets the auto battle's targets on a map of mixed levels (inferred). One already fighting it is fought back.
+    /// </summary>
+    private bool Huntable(GameSession bot, MonsterUnit m) => m.Target == bot
+        || !m.Template.IsBoss && bot.Progress is { } p && m.Template.Level <= BotPopulation.TopLevel(p.Level, director.FarmMaxLevel);
+
+    /// <summary>A monster more than <see cref="BotPopulation.HuntBelow"/> levels below the bot weighs as one this much farther
+    /// (beyond the chase area and a wake's jitter), so it hunts its own band first and the weaker ones only when none is near
+    /// (inferred).</summary>
+    private static float Remoteness(GameSession bot, MonsterUnit m) =>
+        bot.Progress is { } p && m.Template.Level < p.Level - BotPopulation.HuntBelow ? UnderBand : 0;
+    private const float UnderBand = ChaseArea + 15f;
 
     /// <summary>Every decision while fighting: a new search once the target is gone or out of the chase area, a chase when it
     /// moved off.</summary>
     private void Fight(GameSession bot, BotMind mind, TimeSpan now)
     {
+        if (mind.Target is { } seen && (mind.TargetHp == 0 || seen.Hp < mind.TargetHp))
+        {
+            if (mind.TargetHp != 0) mind.FightSince = now; // the target lost HP: the fight goes on
+            mind.TargetHp = seen.Hp;
+        }
         if (mind.Target is not { } target || !Alive(bot, target) || !InChaseArea(mind, target) || now - mind.FightSince > GiveUp)
         {
             Seek(bot, mind, now);
             return;
         }
         if (!InReach(bot, bot.Position.X, bot.Position.Z, target)) { StartPathTo(bot, mind, now, target.X, target.Z); return; }
-        // The server's attack loop ended (a refused swing, a step): the auto battle casts again.
-        if (bot.Attack == null && bot.SkillCast == null && now >= mind.CastAt) Attack(bot, mind, target);
+        Engage(bot, mind, target, now);
+    }
+
+    /// <summary>The fighting bots' own faster turn: each one in reach of its target casts again (<see cref="Engage"/>).</summary>
+    private void FightPass(Pass pass, int shard, TimeSpan now)
+    {
+        var fighters = pass.FightList;
+        fighters.Clear();
+        fighters.AddRange(pass.Fighters);
+        foreach (var bot in fighters)
+        {
+            // A bot that moved to another loop's map fights on there: its next Engage enrolls it with that loop.
+            if (bot.Role == null || (loop.Shards?.ShardOf(bot) ?? LoopShards.World) != shard || bot.Dead
+                || bot.GetSlot(Mind) is not { State: BotMind.Phase.Fighting, Target: { } target } mind
+                || !Alive(bot, target) || !Awake(bot.WorldScene))
+            {
+                pass.Fighters.Remove(bot);
+                continue;
+            }
+            if (InReach(bot, bot.Position.X, bot.Position.Z, target)) Engage(bot, mind, target, now);
+        }
+        fighters.Clear();
+    }
+
+    /// <summary>
+    /// The auto battle's next cast at <paramref name="target"/>: a wheel skill whose tree fires (<see cref="BotSkills"/>),
+    /// else the career's normal attack when the server's attack loop is not already on this target (a skill with
+    /// SkillConfig _iIfAutoAtk 0 ends the loop). One request per reply wait.
+    /// </summary>
+    private void Engage(GameSession bot, BotMind mind, MonsterUnit target, TimeSpan now)
+    {
+        _passes.For(bot).Fighters.Add(bot);
+        if (now < mind.CastAt) return;
+        // 31029 on a new target, also for a fight staged at a wake.
+        if (mind.Locked != target.Uid)
+        {
+            mind.Locked = target.Uid;
+            Send(bot, CombatService.LockEnemy, new LockEnemyReq { EnemyId = target.Uid });
+        }
+        int slot = mind.SkillSlot;
+        if (Skills.Next(bot, target, ref slot) is { } cast)
+        {
+            mind.SkillSlot = slot;
+            Send(bot, CombatService.UseSkill, cast);
+            mind.CastAt = now + CastReply;
+            return;
+        }
+        if (bot.SkillCast != null || bot.Attack?.Target == target) return;
+        int skill = services.Skills.CurrentAttack(bot);
+        if (skill <= 0) { Wait(mind, now, 5, 10); return; }
+        Send(bot, CombatService.UseSkill, new CastSkillReq { SkillId = skill, TargetId = target.Uid, Face = FaceTo(bot.Position.X, bot.Position.Z, target) });
+        mind.CastAt = now + CastReply;
     }
 
     /// <summary>The chase ends in reach: the walk stops where it is (bStop), then the attack, in that order.</summary>
@@ -154,19 +233,13 @@ internal sealed partial class BotBrain
         }, "bot stop to attack");
     }
 
-    /// <summary>31029 (on a new target) and 31102 for the career's current normal attack.</summary>
+    /// <summary>The fight's first cast at once (<see cref="Engage"/>, which locks a new target with 31029).</summary>
     private void Attack(GameSession bot, BotMind mind, MonsterUnit target)
     {
         mind.State = BotMind.Phase.Fighting;
-        if (mind.Locked != target.Uid)
-        {
-            mind.Locked = target.Uid;
-            Send(bot, CombatService.LockEnemy, new LockEnemyReq { EnemyId = target.Uid });
-        }
-        int skill = services.Skills.CurrentAttack(bot);
-        if (skill <= 0) { Wait(mind, _now, 5, 10); return; }
-        float face = FaceTo(bot.Position.X, bot.Position.Z, target);
-        Send(bot, CombatService.UseSkill, new CastSkillReq { SkillId = skill, TargetId = target.Uid, Face = face });
+        if (mind.Locked != target.Uid) mind.TargetHp = 0;
+        mind.CastAt = _now;
+        Engage(bot, mind, target, _now);
     }
 
     /// <summary>Dead: a few seconds on the ground (inferred), then the field revive (31013), anchored where it stands up.</summary>
@@ -178,7 +251,7 @@ internal sealed partial class BotBrain
             mind.Target = null;
             mind.Locked = 0;
             mind.State = BotMind.Phase.Reviving;
-            mind.Until = now + TimeSpan.FromSeconds(3 + _random.NextDouble() * 5);
+            mind.Until = now + TimeSpan.FromSeconds(3 + Random.Shared.NextDouble() * 5);
             return;
         }
         if (now < mind.Until) return;
@@ -193,19 +266,22 @@ internal sealed partial class BotBrain
     {
         mind.Target = null;
         mind.Locked = 0;
+        mind.TargetHp = 0;
+        _passes.For(bot).Fighters.Remove(bot);
+        bot.LineupRun = null; // a Lineup step scheduled before the sleep must not cast after a quick wake
         if (bot.Attack == null && bot.SkillCast == null) return;
-        try { loop.Post(() => services.Combat.InterruptAsync(bot)); }
+        try { loop.PostOn(bot, () => services.Combat.InterruptAsync(bot)); }
         catch (InvalidOperationException) { } // the loop took no more work: a stop
     }
 
     /// <summary>
-    /// A client request through the same handler as a socket's, from a loop post outside any role scope. A request that
-    /// reaches the loop after its bot fell asleep is dropped: a sleeping bot does nothing.
+    /// A client request through the same handler as a socket's, from a post on the bot's loop outside any role scope. A
+    /// request that reaches the loop after its bot fell asleep is dropped: a sleeping bot does nothing.
     /// </summary>
     private void Send(GameSession bot, uint id, IMessage request)
     {
         byte[] body = request.ToByteArray();
-        try { loop.Post(() => bot.Role == null || IsAsleep(bot) ? Task.CompletedTask : messages.HandleAsync(bot, id, body)); }
+        try { loop.PostOn(bot, () => bot.Role == null || IsAsleep(bot) ? Task.CompletedTask : messages.HandleAsync(bot, id, body)); }
         catch (InvalidOperationException) { } // the loop took no more work: a stop
     }
 

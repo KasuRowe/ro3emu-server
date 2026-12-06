@@ -94,10 +94,14 @@ public sealed class AuctionStore(AccountStore accounts)
     {
         long generation = _accounts.Caches.Current(WrittenCache.Auction);
         lock (_cacheLock)
+        {
+            // A write drops every type's list (and the self index built on it), not only the type asked again.
+            if (_ofTypeGeneration != generation) { _ofType.Clear(); _ofTypeGeneration = generation; }
             if (_ofType.TryGetValue(type, out var hit) && hit.Generation == generation) return hit.Items;
+        }
         var items = _accounts.ReadSync<List<Item>>(new AuctionReadPlan(AuctionReadKind.OfType, (long)type));
         lock (_cacheLock)
-            if (_accounts.Caches.Current(WrittenCache.Auction) == generation) _ofType[type] = (generation, items);
+            if (Enum.IsDefined(type) && _accounts.Caches.Current(WrittenCache.Auction) == generation) _ofType[type] = (generation, items);
         return items;
     }
 
@@ -107,6 +111,73 @@ public sealed class AuctionStore(AccountStore accounts)
     private readonly object _cacheLock = new();
     private (long Generation, IReadOnlyList<Item> Items)? _open;
     private readonly Dictionary<AuctionType, (long Generation, IReadOnlyList<Item> Items)> _ofType = [];
+    private long _ofTypeGeneration = -1;
+
+    /// <summary>
+    /// The lots of one type a role's self list (QuerySelfAuction) can show, in <see cref="ItemsOfType"/> order: for the
+    /// dungeon type every lot not settled, for the others the lots the role owns or joined. Each client asks about once
+    /// a second and the request filtered every lot of the type, settled ones included, three times; at 1000 players
+    /// that was two thirds of all messages. The index belongs to the list it was built from, which a write replaces.
+    /// </summary>
+    public IReadOnlyList<Item> SelfCandidates(AuctionType type, long role)
+    {
+        if (!Enum.IsDefined(type) || role <= 0) return []; // a client may send any number as the type
+        var index = _selfIndex.GetValue(ItemsOfType(type), items => new SelfIndex(type, items));
+        return type == AuctionType.Dungeon ? index.Unsettled : index.ByRole.GetValueOrDefault(role) ?? [];
+    }
+
+    /// <summary>
+    /// The newest dungeon lots (up to <paramref name="limit"/>) the role was eligible for, any state: what its client may
+    /// still list after a relog or a restart when the self list has no row for it. A role that never had a dungeon lot gets
+    /// none. Kept in the same index as <see cref="SelfCandidates"/>, so no request scans the lots.
+    /// </summary>
+    public IReadOnlyList<long> RecentDungeonLots(long role, int limit)
+    {
+        if (role <= 0) return [];
+        var index = _selfIndex.GetValue(ItemsOfType(AuctionType.Dungeon), items => new SelfIndex(AuctionType.Dungeon, items));
+        return index.RecentByRole.TryGetValue(role, out var ids) ? ids.Count <= limit ? ids : ids[..limit] : [];
+    }
+
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<IReadOnlyList<Item>, SelfIndex> _selfIndex = [];
+
+    private sealed class SelfIndex
+    {
+        public readonly List<Item> Unsettled = [];
+        public readonly Dictionary<long, List<Item>> ByRole = [];
+        /// <summary>Dungeon lots by eligible role, newest (highest id) first.</summary>
+        public readonly Dictionary<long, List<long>> RecentByRole = [];
+
+        public SelfIndex(AuctionType type, IReadOnlyList<Item> items)
+        {
+            foreach (var item in items)
+            {
+                if (type == AuctionType.Dungeon)
+                {
+                    if (item.State != AuctionState.Settled) Unsettled.Add(item);
+                    foreach (long role in item.Eligible.Where(r => r > 0).Distinct())
+                    {
+                        if (!RecentByRole.TryGetValue(role, out var ids)) RecentByRole[role] = ids = [];
+                        ids.Add(item.Id);
+                    }
+                    continue;
+                }
+                if (item.Owner > 0) Add(item.Owner, item); // a lot nobody bid on or bought has no owner
+                foreach (long role in item.Joined) if (role > 0 && role != item.Owner) Add(role, item);
+            }
+            SortRecent();
+        }
+
+        private void SortRecent()
+        {
+            foreach (var ids in RecentByRole.Values) ids.Sort((a, b) => b.CompareTo(a));
+        }
+
+        private void Add(long role, Item item)
+        {
+            if (!ByRole.TryGetValue(role, out var list)) ByRole[role] = list = [];
+            if (list.Count == 0 || !ReferenceEquals(list[^1], item)) list.Add(item);
+        }
+    }
     private (long Generation, IReadOnlyList<Prebuy> Orders)? _pendingPrebuys;
     private (long Generation, IReadOnlyList<Run> Runs)? _pendingRuns;
 
@@ -123,6 +194,9 @@ public sealed class AuctionStore(AccountStore accounts)
 
     public Item? Get(long id)
         => _accounts.ReadSync<Item?>(new AuctionReadPlan(AuctionReadKind.Item, id));
+
+    public Task<Item?> GetAsync(long id)
+        => _accounts.ReadAsync<Item?>(new AuctionReadPlan(AuctionReadKind.Item, id));
 
     internal void EnlistSave(Item item, RoleItemPlanBuilder transaction)
     {

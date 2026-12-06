@@ -71,6 +71,10 @@ public sealed class RoleStore(AccountStore accounts)
         QueueFullPatience.RunAsync(() => _accounts.ReadAsync<bool>(new RewardSourceReadPlan(source)), RewardSourcePatience);
 
     public RoleItemPlanBuilder NewTransaction() => new(_accounts);
+    internal ItemGuidBlocks ItemGuids => _accounts.ItemGuids;
+    /// <summary>Stage C3: whether the role has field kills applied in memory and not written (AccountStore.Prepare refuses
+    /// any other inventory or progress write for it).</summary>
+    internal void FieldGainsDirty(long role, IEnumerable<string>? parts) => _accounts.FieldGainsDirty(role, parts);
 
     /// <summary>The selection of <paramref name="role"/> stages its login blobs (see AccountStore.Staging).</summary>
     internal void BeginLoginStaging(long role) => _accounts.BeginStaging(role);
@@ -234,6 +238,13 @@ public sealed class RoleStore(AccountStore accounts)
     }
     public byte[]? LoadAchievementRuntime(long id) => LoadBlob(id, "achievement_runtime");
     public void SaveAchievementRuntime(long id, byte[] value) => SaveBlob(id, "achievement_runtime", value);
+    /// <summary>The achievement runtime written without the loop waiting on SQLite.</summary>
+    internal async Task SaveAchievementRuntimeAsync(long id, byte[] value)
+    {
+        var builder = NewTransaction();
+        builder.RoleBlob(id, "achievement_runtime", value);
+        await CommitAsync(builder, "achievement/runtime");
+    }
     public byte[]? LoadAdventureGroup(long id) => LoadBlob(id, "adventure_group");
     public void SaveAdventureGroup(long id, byte[] value, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "adventure_group", value, transaction);
 
@@ -379,6 +390,10 @@ public sealed class RoleStore(AccountStore accounts)
     public Dictionary<long, byte[]> LoadTowerFirstPasses(long min, long max)
         => _accounts.ReadSync<Dictionary<long, byte[]>>(new TowerFirstPassReadPlan(min, max));
 
+    /// <summary>The same read off the loop: the 32807 query comes on every scene entry.</summary>
+    public Task<Dictionary<long, byte[]>> LoadTowerFirstPassesAsync(long min, long max)
+        => _accounts.ReadAsync<Dictionary<long, byte[]>>(new TowerFirstPassReadPlan(min, max));
+
     public byte[]? LoadSeasonTalent(long id) => LoadBlob(id, "season_talent");
 
     public byte[]? LoadSeasonPage(long id) => LoadBlob(id, "season_page");
@@ -422,7 +437,15 @@ public sealed class RoleStore(AccountStore accounts)
     public byte[]? LoadGrowthClass(long id) => LoadBlob(id, "growth_class");
     public void SaveGrowthClass(long id, byte[] value, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "growth_class", value, transaction);
     public byte[]? LoadFirstHeart(long id) => LoadBlob(id, "first_heart");
-    public void SaveFirstHeart(long id, byte[] value, RoleItemPlanBuilder? transaction = null) => SaveBlob(id, "first_heart", value, transaction);
+    /// <summary>Within a claim's transaction only; a standalone save goes through <see cref="SaveFirstHeartAsync"/>.</summary>
+    public void SaveFirstHeart(long id, byte[] value, RoleItemPlanBuilder transaction) => SaveBlob(id, "first_heart", value, transaction);
+    /// <summary>First Heart's state written without the loop waiting on it; <paramref name="publish"/> runs once it committed.</summary>
+    internal Task SaveFirstHeartAsync(long id, byte[] value, Action publish)
+    {
+        var save = NewTransaction();
+        save.RoleBlob(id, "first_heart", value);
+        return CommitAsync(save, "role/first-heart", _ => publish());
+    }
     public byte[]? LoadPersonal(long id) => LoadBlob(id, "personal");
     public byte[]? LoadSocialOutfit(long id) => LoadBlob(id, "social_outfit");
     public byte[]? LoadEmojiInfo(long id) => LoadBlob(id, "emoji_info");
@@ -538,6 +561,17 @@ public sealed class RoleStore(AccountStore accounts)
             : transaction.ReadRoleBlob(_accounts, id, column);
     }
 
+    /// <summary>The checks of <see cref="SaveBlob"/> before its write: staged during the role's selection, or unchanged.</summary>
+    private bool MustWrite(long id, string column, byte[] value)
+    {
+        if (_accounts.TryStage(id, column, value,
+            () => _accounts.Snapshots.Unchanged(id, column, value) || _accounts.Snapshots.PersistedEqual(id, column, value)))
+            return false;
+        if (!_accounts.Snapshots.Unchanged(id, column, value) && !_accounts.Snapshots.PersistedEqual(id, column, value)) return true;
+        SnapshotVerify.Same(value, () => _accounts.ReadSync<byte[]?>(new RoleBlobReadPlan(id, column)), $"role {id} {column} unchanged save");
+        return false;
+    }
+
     private void SaveBlob(long id, string column, byte[] value, RoleItemPlanBuilder? transaction = null, bool force = false)
     {
         // During the role's selection its default blobs are staged and committed together at the end. A forced barrier is
@@ -584,6 +618,24 @@ public sealed class RoleStore(AccountStore accounts)
 
     public void SaveTaskRuntime(long id, byte[] runtime) => SaveBlob(id, "task_runtime", runtime);
 
+    /// <summary>The quests (unless <paramref name="tasks"/> is null) and their runtime as <see cref="SaveTasks"/> and
+    /// <see cref="SaveTaskRuntime"/> save them, without the loop waiting on SQLite: the caller awaits the commit. Both
+    /// columns go in one transaction, so a full queue or a crash never keeps one without the other.</summary>
+    internal async Task SaveTaskBlobsAsync(long id, byte[]? tasks, byte[] runtime)
+    {
+        var dirty = new List<(string Column, byte[] Value)>(2);
+        if (tasks != null && MustWrite(id, "tasks", tasks)) dirty.Add(("tasks", tasks));
+        if (MustWrite(id, "task_runtime", runtime)) dirty.Add(("task_runtime", runtime));
+        if (dirty.Count == 0) return;
+        var builder = NewTransaction();
+        // The legacy save's snapshot write-through, per column (as the login's staged blobs).
+        var saves = dirty.Select(d => (d.Column, Token: _accounts.Snapshots.BeginSave(id, d.Column), d.Value)).ToArray();
+        foreach (var (column, _, value) in saves) builder.RoleBlob(id, column, value);
+        bool committed = false;
+        try { await CommitAsync(builder, "task/book"); committed = true; }
+        finally { foreach (var (column, token, value) in saves) _accounts.Snapshots.EndSave(id, column, token, value, committed); }
+    }
+
     /// <summary>The library and its mandatory quest debt share one durable boundary. The source is
     /// the role lifecycle, card id and unlock variant; a replay cannot create another obligation.</summary>
     internal async Task CommitCardUnlockAsync(long role, long epoch, int card, bool treasure, byte[] library,
@@ -621,6 +673,15 @@ public sealed class RoleStore(AccountStore accounts)
         builder.ReadRoleBlob(_accounts, role, "wild_afk");
     internal byte[]? ReadAreaConcur(RoleItemPlanBuilder builder, long role) =>
         builder.ReadRoleBlob(_accounts, role, "area_concur");
+
+    /// <summary>The quests and their runtime state written without the loop waiting on SQLite.</summary>
+    internal async Task SaveTaskBookAsync(long role, byte[] tasks, byte[] runtime)
+    {
+        var builder = NewTransaction();
+        builder.RoleBlob(role, "tasks", tasks);
+        builder.RoleBlob(role, "task_runtime", runtime);
+        await CommitAsync(builder, "task/book");
+    }
 
     /// <summary>Only a fully settled task pass may erase the debt; its tasks/runtime snapshot and
     /// debt clear commit together. Award failures leave the original source for reconnect recovery.</summary>

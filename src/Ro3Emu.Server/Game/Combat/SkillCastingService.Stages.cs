@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Romsg;
 using Ro3Emu.Server.Data.Config;
@@ -17,7 +16,8 @@ public sealed partial class SkillCastingService
     private const int FlightOutlastsMs = 500, ShadowReturnMs = 200;
 
     private sealed class ShadowSpot { public Vec3? At; public long Until; public bool Ending; public JsonElement Row; }
-    private readonly ConditionalWeakTable<GameSession, ShadowSpot> _shadowSpots = [];
+    private static readonly SessionSlot<ShadowSpot> ShadowSpotsSlot = new(clearOnRoleReset: false);
+    private readonly SessionMap<ShadowSpot> _shadowSpots = new(ShadowSpotsSlot);
 
     /// <summary>High-Energy Impact: "become Flying and gain a Shield ... You can Move and have [Immunity] during this
     /// time. Tap the skill again or wait until the Flying duration ends to attack Below".
@@ -36,7 +36,8 @@ public sealed partial class SkillCastingService
         int fallsIn = Math.Max(1, LandingOffset(skill, action) - (int)Math.Max(0, Now - action.StartMs));
         ScheduleRuntime(action.WorldScene, TimeSpan.FromMilliseconds(fallsIn), async () =>
         {
-            if (s.Dead || s.Role?.Id != action.OwnerId || s.WorldScene != action.WorldScene || !s.Buffs.Any(b => b.ConfigId == FlyingBuff)) return;
+            if (s.Dead || s.Role?.Id != action.OwnerId || s.WorldScene != action.WorldScene || !s.Buffs.Any(b => b.ConfigId == FlyingBuff)
+                || Bots.BotBrain.Sleeps(s)) return;
             var request = action.Request.Clone();
             request.SkillId = (int)landing.Id;
             request.TargetPos = s.Position.Clone();

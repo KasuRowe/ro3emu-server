@@ -21,8 +21,84 @@ public sealed partial class GameLoop
     public void PostRuntime(Func<Task> work, [CallerMemberName] string origin = "runtime")
         => Post(() => RunRuntimeIntentAsync(origin, work));
 
+    /// <summary>
+    /// <see cref="ScheduleRuntime(TimeSpan, Func{Task}, string)"/> for the world's own work (an event spanning maps, its
+    /// shared actors): it runs on the world loop even when a map's work queued it (<see cref="LoopShards.World"/>).
+    /// </summary>
+    public void ScheduleRuntimeOnWorld(TimeSpan delay, Func<Task> work, [CallerMemberName] string origin = "runtime")
+        => ScheduleCore(delay, () => RunRuntimeIntentAsync(origin, work), bind: false);
+
+    /// <summary><see cref="ScheduleRuntime(TimeSpan, Func{Task}, string)"/> for one map's work (a cast's later hit).</summary>
+    public void ScheduleRuntime(long worldScene, TimeSpan delay, Func<Task> work, [CallerMemberName] string origin = "runtime")
+        => ScheduleCore(delay, OnMap(worldScene, () => RunRuntimeIntentAsync(origin, work)), bind: false);
+
     public void TrackRuntimeDetached(string name, Func<Task> work)
         => TrackDetached(name, () => RunRuntimeIntentAsync(name, work));
+
+    /// <summary>Runtime work of one session (a ticker's swing or regeneration) on the loop that would own the session.</summary>
+    public void TrackRuntimeDetached(GameSession session, string name, Func<Task> work)
+        => TrackDetached(name, OnSession(session, () => RunRuntimeIntentAsync(name, work)));
+
+    /// <summary>
+    /// <see cref="PostRuntime(Func{Task}, string)"/> on the loop that would own <paramref name="session"/>. Unlike
+    /// <see cref="PostRuntimeFor"/> it runs even after the session's role changed: for work that checks that itself.
+    /// </summary>
+    public void PostRuntimeOn(GameSession session, Func<Task> work, [CallerMemberName] string origin = "runtime")
+        => PostCore(OnSession(session, () => RunRuntimeIntentAsync(origin, work)), bind: false);
+
+    /// <summary><see cref="PostRuntimeOn"/> after a delay: runs on the session's loop whatever its role is then.</summary>
+    public void ScheduleRuntimeOn(GameSession session, TimeSpan delay, Func<Task> work, [CallerMemberName] string origin = "runtime")
+        => ScheduleCore(delay, OnSession(session, () => RunRuntimeIntentAsync(origin, work)), bind: false);
+
+    /// <summary>Queued work on the loop that would own <paramref name="session"/>, entering no scope (it admits its own
+    /// keys): <see cref="Post"/> for a session's work. With the loop split off this is just <see cref="Post"/>.</summary>
+    internal void PostOn(GameSession session, Func<Task> work) => PostCore(OnSession(session, work), bind: false);
+
+    /// <summary>Queued work on the world loop whichever loop queues it, entering no scope (a global deadline).</summary>
+    internal void PostOnWorld(Func<Task> work) => PostCore(work, bind: false);
+
+    /// <summary><see cref="TrackDetached"/> on the loop that would own <paramref name="session"/> (its lazy writes).</summary>
+    public void TrackDetachedOn(GameSession session, string name, Func<Task> work) => TrackDetached(name, OnSession(session, work));
+
+    /// <summary>Runtime work of one map (its monsters' timers, its units' buffs) on the loop that would own the map.</summary>
+    public void TrackRuntimeDetached(long worldScene, string name, Func<Task> work)
+        => TrackDetached(name, OnMap(worldScene, () => RunRuntimeIntentAsync(name, work)));
+
+    /// <summary>
+    /// One session's step of a ticker that walks every session (stage E1, <see cref="LoopShards"/>): it runs on the
+    /// loop that would own the session. With the loop split off this is just <paramref name="work"/>.
+    /// </summary>
+    public Task OnSessionAsync(GameSession session, Func<Task> work) =>
+        Shards is { } shards ? shards.RunAsync(shards.ShardOf(session), work) : work();
+
+    /// <summary>
+    /// A ticker's synchronous step for one session (its slot state, the posts it queues) on the loop that would own the
+    /// session, until the scope is disposed. With the split off it does nothing.
+    /// </summary>
+    internal LoopShards.Scope EnterSession(GameSession session) =>
+        Shards is { } shards ? shards.Enter(shards.ShardOf(session)) : default;
+
+    /// <summary>
+    /// Whether the running work is off the loop that would own <paramref name="session"/> (off the loop thread, or on
+    /// another shard): state the session's loop owns (its slots, a service's per-loop sets) is then reached by posting
+    /// to that loop first.
+    /// </summary>
+    public bool OffOwnerLoop(GameSession session) =>
+        !IsOnLoop || Shards is { } shards && shards.Current != shards.ShardOf(session);
+
+    /// <summary><see cref="OnSessionAsync(GameSession, Func{Task})"/> without a closure while the split is off (every tick).</summary>
+    public Task OnSessionAsync(GameSession session, Func<GameSession, Task> work) =>
+        Shards is { } shards ? shards.RunAsync(shards.ShardOf(session), () => work(session)) : work(session);
+
+    /// <summary>
+    /// Stage E1 (<see cref="LoopShards"/>): role work runs on the loop of the session's map when it starts. Stage E2 must
+    /// forward work whose session moved to another loop meanwhile rather than run it where it was queued.
+    /// </summary>
+    private Func<Task> OnSession(GameSession session, Func<Task> work) =>
+        Shards is { } shards ? () => shards.RunAsync(shards.ShardOf(session), work) : work;
+
+    private Func<Task> OnMap(long worldScene, Func<Task> work) =>
+        Shards is { } shards && worldScene != 0 ? () => shards.RunAsync(shards.ShardOf(worldScene), work) : work;
 
     private Task RunRuntimeIntentAsync(string origin, Func<Task> work) => Owners is { } owners
         ? owners.RunRuntimeAsync("runtime/" + origin, work) : work();
@@ -38,14 +114,15 @@ public sealed partial class GameLoop
     public void PostRuntimeFor(GameSession session, Func<Task> work, [CallerMemberName] string origin = "role runtime")
     {
         var current = CurrentFor(session);
-        PostRuntime(() => current() ? work() : Task.CompletedTask, origin);
+        PostCore(OnSession(session, () => RunRuntimeIntentAsync(origin, () => current() ? work() : Task.CompletedTask)), bind: false);
     }
 
     /// <summary><see cref="PostRuntimeFor"/> after a delay.</summary>
     public void ScheduleRuntimeFor(GameSession session, TimeSpan delay, Func<Task> work, [CallerMemberName] string origin = "role runtime")
     {
         var current = CurrentFor(session);
-        ScheduleRuntime(delay, () => current() ? work() : Task.CompletedTask, origin);
+        ScheduleCore(delay, OnSession(session, () => RunRuntimeIntentAsync(origin, () => current() ? work() : Task.CompletedTask)),
+            bind: false);
     }
 
     private static Func<bool> CurrentFor(GameSession session)
@@ -59,7 +136,8 @@ public sealed partial class GameLoop
                 owner.State is RoleOwnerState.Loading or RoleOwnerState.Attached);
     }
 
-    /// <summary>A detached role timer captures its attachment before queueing; a role switch cancels its intent.</summary>
+    /// <summary>A detached role timer captures its attachment before queueing; a role switch cancels its intent. Either
+    /// <paramref name="work"/> starts or <paramref name="discarded"/> runs (unless the loop stops first).</summary>
     public void PostOwned(GameSession session, Func<Task> work, [CallerMemberName] string origin = "role timer", Action? discarded = null)
         => PostOwned(session, [], work, origin, discarded);
 
@@ -74,19 +152,45 @@ public sealed partial class GameLoop
             ReferenceEquals(session.Attachment, lease) && lease?.Cancelled != true &&
             (owner == null ? lease == null : lease != null && ReferenceEquals(owner.Attachment, lease) &&
                 owner.State is RoleOwnerState.Loading or RoleOwnerState.Attached);
-        Post(async () =>
+        async Task RunAsync()
         {
-            if (!Current()) { discarded?.Invoke(); return; }
-            if (Owners is not { } owners || role == null) { await work(); return; }
-            using var scope = await owners.EnterAsync("timer/" + origin,
-                [.. additionalKeys.Append(ReservationKey.Role(role.Id)).Distinct()]);
-            if (!Current()) { discarded?.Invoke(); return; }
-            if (owner != null) scope.Context.Pin(owner);
-            await work();
-        });
+            bool started = false;
+            try
+            {
+                if (!Current()) return;
+                if (Owners is not { } owners || role == null) { started = true; await work(); return; }
+                using var scope = await owners.EnterAsync("timer/" + origin,
+                    [.. additionalKeys.Append(ReservationKey.Role(role.Id)).Distinct()]);
+                if (!Current()) return;
+                if (owner != null) scope.Context.Pin(owner);
+                started = true;
+                await work();
+            }
+            finally
+            {
+                if (!started) discarded?.Invoke();
+            }
+        }
+        try { PostCore(OnSession(session, RunAsync), bind: false); }
+        catch
+        {
+            discarded?.Invoke();
+            throw;
+        }
     }
 
     private void TickOwned(IGameTicker ticker, GameTime time)
+    {
+        if (Shards != null && ticker is Maps.MapInstance map)
+        {
+            using var shard = Shards.Enter(Shards.ShardOf(map.SceneEntry));
+            TickOwnedCore(ticker, time);
+            return;
+        }
+        TickOwnedCore(ticker, time);
+    }
+
+    private void TickOwnedCore(IGameTicker ticker, GameTime time)
     {
         if (Owners is not { } owners || ticker is Deadlines) { ticker.Tick(time); return; }
         // These families only enqueue intents here; their durable phases declare complete role/event/source keys.

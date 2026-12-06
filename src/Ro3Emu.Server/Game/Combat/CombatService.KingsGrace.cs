@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using Romsg;
 using Ro3Emu.Server.Accounts;
 using Ro3Emu.Server.Data.Config;
@@ -28,7 +27,9 @@ public sealed partial class CombatService
         public long Taken;
     }
 
-    private readonly ConditionalWeakTable<GameSession, Grace> _graces = [];
+    private static readonly SessionSlot<Grace> GracesSlot = new(clearOnRoleReset: false);
+
+    private readonly SessionMap<Grace> _graces = new(GracesSlot);
 
     private static bool SharesWithKingsGrace(ActiveBuff buff) => buff.ConfigId / 100 is KingsGraceGroup or KingsGraceResonanceGroup;
 
@@ -58,7 +59,7 @@ public sealed partial class CombatService
     internal async Task HealPlayerAsync(GameSession p, Role role, long amount)
     {
         if (!ReferenceEquals(p.Role, role) || p.Progress == null) return;
-        using var held = await CharacterService.Lock(p);
+        using var held = await CharacterService.LockAsync(p, flush: false); // HP only: no field checkpoint
         if (!ReferenceEquals(p.Role, role) || p.Dead || p.SceneLoading) return;
         var stats = _character.Stats(p);
         long actual = Math.Min(ModifiedHealing(HealerAttributes(p), stats, amount), Math.Max(0, stats[AttributeId.MaxHp] - stats[AttributeId.Hp]));

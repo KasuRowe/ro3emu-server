@@ -13,12 +13,13 @@ namespace Ro3Emu.Server.Game;
 /// Field Bonus Time: 5035 and the OnHook panel's 434xx requests (LC_DAL_OnHook).
 /// PublicParamConfig supplies the daily 60 minutes, 180 minute cap, 05:00 reset and ten-second kill monitor;
 /// Localization_en 10960000077 proves suspension, dungeon exclusion and MVP aggro exclusion.
-/// (inferred) AutoBattle is the activity switch; only ordinary field kills with granted drops renew the monitor.
+/// Bonus Time follows field kills, not the client's auto battle switch (10960000077: "After Enable Bonus Time, Killing Monsters in the Field");
+/// only ordinary field kills with granted drops renew the monitor.
 /// NPCConfig._iDrop uses environment 0 for reduced rewards and 1 for qualified Bonus Time (inferred);
 /// _iNormalDrop remains additive under its own configured conditions.
 /// No offline reward formula is present in the current schema; 43405 refuses without granting phantom loot.
 /// </summary>
-public sealed partial class WildAfkService : IGameTicker
+public sealed partial class WildAfkService : IShardTicker
 {
     public const uint Sync = 5035, Info = 43401, Notify = 43402, SaveCharge = 43403, Collection = 43404,
         OfflineReward = 43405, Magnification = 43406, DungeonStart = 43408, Start = 43409, Pause = 43410,
@@ -30,7 +31,6 @@ public sealed partial class WildAfkService : IGameTicker
     private readonly FunctionService _functions;
     private readonly TaskService _tasks;
     private readonly DailyActivityService _daily;
-    private readonly SessionRegistry _sessions;
     private readonly World _world;
     private readonly GameLoop _loop;
     private readonly Persistence.WildAfkPersistence _lazySave;
@@ -49,6 +49,11 @@ public sealed partial class WildAfkService : IGameTicker
         [JsonIgnore] public long LastKillAtMs { get; set; }
         [JsonIgnore] public bool PowerSaving { get; set; }
         [JsonIgnore] public string LastReason { get; set; } = "";
+        /// <summary>The tick slot this state's once-a-second reconcile was last served in (SessionPhases); MinValue
+        /// until a loop first sees it.</summary>
+        [JsonIgnore] public long SecondSlot { get; set; } = long.MinValue;
+        /// <summary>A ticker reconcile is posted and has not finished; the next second skips this state.</summary>
+        [JsonIgnore] internal bool ReconcilePending { get; set; }
         /// <summary>The bytes last written to the role row; an identical state is not written again.</summary>
         [JsonIgnore] public byte[]? Persisted { get; set; }
         /// <summary>The bytes last handed to the lazy save (WildAfkPersistence), not necessarily on disk yet.</summary>
@@ -57,13 +62,19 @@ public sealed partial class WildAfkService : IGameTicker
         /// last one was staged (loop ms). Lazy clock writes wait for them (WildAfkPersistence).</summary>
         [JsonIgnore] public int KillsStaged { get; set; }
         [JsonIgnore] public long KillStagedAtMs { get; set; }
+        /// <summary>A kill is waiting for an in-flight lazy write before it stages: no new lazy write starts until then.</summary>
+        [JsonIgnore] public long KillSettlingUntilMs { get; set; }
+        /// <summary>A daily reset will write the whole state: no lazy write starts until it commits or rolls back.</summary>
+        [JsonIgnore] public long ResetHoldUntilMs { get; set; }
+        /// <summary>A durable checkpoint is committing: no lazy write starts until it ends (it would race its revision).</summary>
+        [JsonIgnore] public bool CheckpointInFlight { get; set; }
         /// <summary>The 5035 body this session last synced; an identical one is not diffed again.</summary>
         [JsonIgnore] public byte[]? SyncedInfo { get; set; }
         [JsonIgnore] public SemaphoreSlim Gate { get; } = new(1, 1);
     }
 
     public WildAfkService(GameData data, RoleStore roles, FunctionService functions, TaskService tasks, DailyActivityService daily,
-        SessionRegistry sessions, World world, GameLoop loop, SceneService scene, CombatService combat, RewardService rewards,
+        World world, GameLoop loop, SceneService scene, CombatService combat, RewardService rewards,
         Persistence.WildAfkPersistence lazySave)
     {
         this._lazySave = lazySave;
@@ -72,7 +83,6 @@ public sealed partial class WildAfkService : IGameTicker
         this._functions = functions;
         this._tasks = tasks;
         this._daily = daily;
-        this._sessions = sessions;
         this._world = world;
         this._loop = loop;
         scene.Leaving.Subscribe(s => SuspendAsync(s));
@@ -131,16 +141,43 @@ public sealed partial class WildAfkService : IGameTicker
 
     private bool Ordinary(MonsterUnit monster) => _data.Row("NPCConfig", monster.Template.NpcId) is { } npc
         && GameData.Int(npc, "_iWildMonsters") == 1 && GameData.Int(npc, "_iNPCSubType") is 1 or 2;
-    // Only the player's own map: this runs every second per auto-battling player.
-    private bool MvpAggro(GameSession s) => _world.UnitsIn(s.WorldScene).OfType<MonsterUnit>().Any(m => !m.Dead && !m.Returning
-        && m.WorldScene == s.WorldScene && m.Target == s && _data.Row("NPCConfig", m.Template.NpcId) is { } npc
-        && GameData.Int(npc, "_iNPCSubType") is 3 or 4);
+    // Only the player's own map: this runs every second per auto-battling player and several times per kill, and each call
+    // walked every unit of the map (about a quarter of the loop's working time at 200 players). The players an MVP or boss targets are
+    // collected once per map per tick instead: a target taken within the same 50 ms tick counts from the next one.
+    internal bool MvpAggro(GameSession s) => MvpTargets(s.WorldScene).Contains(s);
+
+    // Cleared when the tick moves on, so a set never keeps a session (or a map nobody visits) past its tick.
+    private readonly Dictionary<long, HashSet<GameSession>> _mvpTargets = [];
+    private readonly HashSet<GameSession> _noMvpTargets = [];
+    private long _mvpTargetsTick = -1;
+
+    private HashSet<GameSession> MvpTargets(long scene)
+    {
+        long tick = _loop.TickSerial;
+        if (tick != _mvpTargetsTick) { _mvpTargets.Clear(); _mvpTargetsTick = tick; }
+        if (_mvpTargets.TryGetValue(scene, out var known)) return known;
+        HashSet<GameSession>? targets = null;
+        foreach (var unit in _world.UnitsIn(scene))
+            if (unit is MonsterUnit { Dead: false, Returning: false, Target: GameSession target } m && m.WorldScene == scene
+                && IsMvp(m.Template.NpcId))
+                (targets ??= []).Add(target);
+        return _mvpTargets[scene] = targets ?? _noMvpTargets;
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> _mvpNpcs = new();
+
+    private bool IsMvp(int npcId) => _mvpNpcs.TryGetValue(npcId, out bool mvp) ? mvp
+        : _mvpNpcs.GetOrAdd(npcId, Data.Config.NPCConfig.Get(_data, npcId) is { NPCSubType: 3 or 4 });
+
+    /// <summary>The game's own zone (the loop clock's), as the daily reset (DailyActivityService) reads it.</summary>
+    private TimeZoneInfo Zone => _loop.Time.LocalTimeZone;
+    private DateTime LocalDate(long unixSeconds) => TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeSeconds(unixSeconds), Zone).Date;
 
     private long Epoch(long nowMs)
     {
-        var local = DateTimeOffset.FromUnixTimeMilliseconds(nowMs).LocalDateTime;
+        var local = TimeZoneInfo.ConvertTime(DateTimeOffset.FromUnixTimeMilliseconds(nowMs), Zone).DateTime;
         var day = local.AddHours(-(Data.Config.PublicParams.Of(_data).OnHookDailyRefreshTime ?? 5)).Date.AddHours((Data.Config.PublicParams.Of(_data).OnHookDailyRefreshTime ?? 5));
-        return new DateTimeOffset(day).ToUnixTimeSeconds();
+        return GameCalendar.ToUnixSeconds(day, Zone);
     }
 
     /// <summary>Before quest login: persisted seconds, rollover and a safe full 5035 even for a locked new role.</summary>
@@ -180,6 +217,8 @@ public sealed partial class WildAfkService : IGameTicker
     /// Anything else is written at once and is a barrier for the lazy part.</param>
     private void Save(GameSession s, bool lazy = false)
     {
+        // A failed field checkpoint abandoned this role's state: it reloads from SQL, nothing of it is saved now.
+        if (s.FieldGains is { Abandoned: true }) return;
         var state = s.Activities.WildAfk!;
         var bytes = JsonSerializer.SerializeToUtf8Bytes(state);
         if (lazy)
@@ -211,8 +250,8 @@ public sealed partial class WildAfkService : IGameTicker
     {
         long epoch = Epoch(now);
         if (epoch <= state.DailyEpoch) return false;
-        var previous = DateTimeOffset.FromUnixTimeSeconds(state.DailyEpoch).LocalDateTime.Date;
-        var current = DateTimeOffset.FromUnixTimeSeconds(epoch).LocalDateTime.Date;
+        var previous = LocalDate(state.DailyEpoch);
+        var current = LocalDate(epoch);
         long days = Math.Max(1, (current - previous).Days);
         state.Info.HighMultiplierTimeSeconds = Math.Min(CapSeconds, state.Info.HighMultiplierTimeSeconds + days * DailySeconds);
         state.Info.TodayKillCount = 0;
@@ -228,7 +267,7 @@ public sealed partial class WildAfkService : IGameTicker
 
     private string InactiveReason(GameSession s, long now)
     {
-        if (!Unlocked(s) || !Field(s) || s.SceneLoading || s.Dead || !s.Combat.AutoBattle) return "";
+        if (!Unlocked(s) || !Field(s) || s.SceneLoading || s.Dead) return "";
         if (MvpAggro(s)) return "MvpHate"; // enum_OnHookSuspendReason, localized by LC_DAL_OnHook.
         if (s.Activities.WildAfk!.LastKillAtMs == 0 || now >= s.Activities.WildAfk.LastKillAtMs + MonitorMs) return "NoKillTimeout";
         return "active";
@@ -248,6 +287,7 @@ public sealed partial class WildAfkService : IGameTicker
         // Settle the old day's eligible interval before adding the new allowance, even if the loop crossed 05:00.
         bool reset = Epoch(now) > state.DailyEpoch;
         if (reset && publish && s.Activities.DailyReady) await _daily.ReconcileAsync(s);
+        info = state.Info; // a committed daily reset installed the new day's info (PlanDailyRollover); running stays as it was
         if (reset && running) ConsumeUntil(state, Math.Min(now, Epoch(now) * 1000));
         if (reset && !publish && PendingDailyAward(state, s.Activities.Daily, s.Tasks, s.Activities.DailyRows))
         {
@@ -255,6 +295,8 @@ public sealed partial class WildAfkService : IGameTicker
             Save(s); // disconnected: preserve the ending period until login can settle its held award
             return;
         }
+        // Stage C3: the ending day's deferred kill records are written before the new day replaces them.
+        if (reset && publish && s.FieldGains?.Parts.ContainsKey("wild_afk") == true) await FieldGainsService.FlushNowAsync(s);
         if (reset)
         {
             Restore(state, now);
@@ -279,7 +321,10 @@ public sealed partial class WildAfkService : IGameTicker
         // clock. Durable: the daily reset, the end of Bonus Time, and leaving the world (publish false); toggles and snapshots
         // save on their own.
         bool exhausted = running && !info.IsHighMagnification;
-        Save(s, lazy: publish && !reset && !exhausted);
+        // The daily reset and the end of Bonus Time are durable before they are shown, but the loop does not wait on
+        // SQLite for them: every online player crosses 05:00 at once. Leaving the world stays a synchronous barrier.
+        if (publish && (reset || exhausted)) await CheckpointAsync(s, state);
+        else Save(s, lazy: publish);
         if (!publish) return; // Disconnected sockets must not interrupt durable accounting or world cleanup.
         if (consumed > 0) await _tasks.OnBonusTimeConsumedAsync(s, consumed); // Connect target 106014
         // (inferred) The [106901] quests (500130 [106901,3600], 386060 [106901,300]) need and show whole minutes. Settling
@@ -299,15 +344,62 @@ public sealed partial class WildAfkService : IGameTicker
     private async Task<bool> BeforeDailyResetAsync(GameSession s, long boundary)
     {
         if (s.Activities.WildAfk is not { } state || !Owns(s, state) || state.DailyEpoch != s.Activities.Daily?.DailyEpoch) return true;
-        if (state.Info.IsHighMagnification && !state.Info.IsSuspended && state.AccountedAtMs < boundary * 1000)
+        // No lazy write starts until the reset commits or rolls back (or the bound passes), and one already submitted
+        // settles first, so neither the checkpoint below nor the reset has to overtake it with a synchronous write.
+        state.ResetHoldUntilMs = Now + ResetHoldMs;
+        try
         {
-            ConsumeUntil(state, boundary * 1000);
-            Save(s);
+            for (int round = 0; round < 3 && _lazySave.InFlight(s); round++)
+                try { await _lazySave.WhenSettled(s).WaitAsync(SettleLimit); }
+                catch (TimeoutException) { break; }
+            if (!Owns(s, state)) return true;
+            if (state.Info.IsHighMagnification && !state.Info.IsSuspended && state.AccountedAtMs < boundary * 1000)
+                ConsumeUntil(state, boundary * 1000);
+            // The old period's durable checkpoint, before the award that may depend on it (3600 s used): written without the
+            // loop waiting on it. Every online player resets at once, and a synchronous write each stalled the loop.
+            await CheckpointAsync(s, state);
+            if (PendingDailyAward(state, s.Activities.Daily, s.Tasks, s.Activities.DailyRows)) await _tasks.SettleOwnerProgressCoreAsync(s);
+            if (!Owns(s, state)) return true;
+            if (!PendingDailyAward(state, s.Activities.Daily, s.Tasks, s.Activities.DailyRows)) return true;
         }
-        if (PendingDailyAward(state, s.Activities.Daily, s.Tasks, s.Activities.DailyRows)) await _tasks.SettleOwnerProgressCoreAsync(s);
-        if (!Owns(s, state)) return true;
-        return !PendingDailyAward(state, s.Activities.Daily, s.Tasks, s.Activities.DailyRows);
+        catch
+        {
+            state.ResetHoldUntilMs = 0; // no reset follows a failed settlement: the lazy part may write again
+            throw;
+        }
+        state.ResetHoldUntilMs = 0;
+        return false;
     }
+
+    /// <summary>A durable write of the state through an owned transaction (the loop does not wait on SQLite); the state
+    /// is marked saved once it committed. A write still in flight is overtaken synchronously, as Save does.</summary>
+    private async Task CheckpointAsync(GameSession s, State state)
+    {
+        // Stage C3: deferred kills' records are in the state; the role's field checkpoint writes it with them, now (it is
+        // the only write of the part admitted until then).
+        if (s.FieldGains?.Parts.ContainsKey("wild_afk") == true) { await FieldGainsService.FlushNowAsync(s); return; }
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(state);
+        if (state.Persisted is { } last && last.AsSpan().SequenceEqual(bytes) && !_lazySave.IsDirty(s)) return;
+        if (_lazySave.InFlight(s) || s.Role is not { } role) { Save(s); return; }
+        long version = _lazySave.Version(s), capturedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        var save = _roles.NewTransaction();
+        save.RoleBlob(role.Id, "wild_afk", bytes);
+        state.CheckpointInFlight = true;
+        try
+        {
+            await _roles.CommitAsync(save, "role/wild-afk", _ =>
+            {
+                if (!Owns(s, state)) return;
+                state.Persisted = bytes;
+                state.LazyMarked = null;
+                _lazySave.PersistedUpTo(s, version, capturedAt);
+            });
+        }
+        finally { state.CheckpointInFlight = false; }
+    }
+
+    /// <summary>(inferred; server tuning) How long a daily reset may hold the lazy clock writes if it never ends.</summary>
+    private const long ResetHoldMs = 60_000;
 
     /// <summary>
     /// The daily reset command (DailyActivityService, TaskLock held under the role's scope; the AFK gate is not
@@ -319,24 +411,33 @@ public sealed partial class WildAfkService : IGameTicker
     {
         if (s.Activities.WildAfk is not { } state || !Owns(s, state)) return null;
         // A lazy capture must not write the planned state before the reset commits, nor hide an unsaved clock from it.
+        // BeforeDailyResetAsync checkpointed the clock and holds the lazy writes, so this rarely writes.
         if (_lazySave.IsDirty(s)) Save(s);
-        var before = JsonSerializer.SerializeToUtf8Bytes(state);
-        long accountedBefore = state.AccountedAtMs;
-        if (Restore(state, Now)) state.AccountedAtMs = Math.Max(state.AccountedAtMs, state.DailyEpoch * 1000);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(state);
-        if (state.Persisted is { } last && last.AsSpan().SequenceEqual(bytes)) return null;
-        return (bytes, () => { state.Persisted = bytes; state.LazyMarked = null; }, () =>
+        // The new day is built on a copy and becomes the session's state only once the reset committed: a lazy capture
+        // can never see an uncommitted new day, and a failed reset leaves the old period as it was.
+        var next = JsonSerializer.Deserialize<State>(JsonSerializer.SerializeToUtf8Bytes(state))!;
+        next.AccountedAtMs = state.AccountedAtMs;
+        if (Restore(next, Now)) next.AccountedAtMs = Math.Max(next.AccountedAtMs, next.DailyEpoch * 1000);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(next);
+        void Install()
         {
-            var old = JsonSerializer.Deserialize<State>(before)!;
-            state.Info = old.Info;
-            state.DailyEpoch = old.DailyEpoch;
-            state.ConsumedTodaySeconds = old.ConsumedTodaySeconds;
-            state.RemainderMs = old.RemainderMs;
-            state.LastToggleMs = old.LastToggleMs;
-            state.TotalDrops = old.TotalDrops;
-            state.AccountedAtMs = accountedBefore;
+            state.Info = next.Info;
+            state.DailyEpoch = next.DailyEpoch;
+            state.ConsumedTodaySeconds = next.ConsumedTodaySeconds;
+            state.RemainderMs = next.RemainderMs;
+            state.LastToggleMs = next.LastToggleMs;
+            state.TotalDrops = next.TotalDrops;
+            state.AccountedAtMs = next.AccountedAtMs;
+            state.ResetHoldUntilMs = 0;
         }
-        );
+        if (state.Persisted is { } last && last.AsSpan().SequenceEqual(bytes)) { Install(); return null; }
+        state.ResetHoldUntilMs = Now + ResetHoldMs; // until the commit or the rollback below
+        return (bytes, () =>
+        {
+            Install();
+            state.Persisted = bytes;
+            state.LazyMarked = null;
+        }, () => state.ResetHoldUntilMs = 0);
     }
 
     /// <summary>Daily row 106 is one 500130 delivery for [106901,3600]; held awards must not expire.</summary>
@@ -450,6 +551,7 @@ public sealed partial class WildAfkService : IGameTicker
     public async Task SettingsChangedAsync(GameSession s, SettingWildAFKInfo setting)
     {
         if (s.Activities.WildAfk is not { } state) return;
+        using var fieldHold = await FieldGainsService.HoldAsync(s); // stage C3: written at once below
         using var scope = await EnterStateScopeAsync(s, state, "settings");
         if (_loop.Owners != null && scope == null) return;
         await state.Gate.WaitAsync();
@@ -488,6 +590,7 @@ public sealed partial class WildAfkService : IGameTicker
     public async Task ToggleAsync(GameSession s, bool enabled, bool legacy = false)
     {
         if (s.Activities.WildAfk is not { } state) return;
+        using var fieldHold = await FieldGainsService.HoldAsync(s); // stage C3: written at once below
         using var scope = await EnterStateScopeAsync(s, state, "toggle");
         if (_loop.Owners != null && scope == null) return;
         await state.Gate.WaitAsync();
@@ -529,6 +632,7 @@ public sealed partial class WildAfkService : IGameTicker
     public async Task CollectAsync(GameSession s, SetMonsterCollectionReq req)
     {
         if (s.Activities.WildAfk is not { } state) return;
+        using var fieldHold = await FieldGainsService.HoldAsync(s); // stage C3: written at once below
         using var scope = await EnterStateScopeAsync(s, state, "collect");
         if (_loop.Owners != null && scope == null) return;
         await state.Gate.WaitAsync();
@@ -559,6 +663,7 @@ public sealed partial class WildAfkService : IGameTicker
     public async Task SnapshotAsync(GameSession s)
     {
         if (s.Activities.WildAfk is not { } state) return;
+        using var fieldHold = await FieldGainsService.HoldAsync(s); // stage C3: written at once below
         using var scope = await EnterStateScopeAsync(s, state, "snapshot");
         if (_loop.Owners != null && scope == null) return;
         await state.Gate.WaitAsync();
@@ -600,7 +705,7 @@ public sealed partial class WildAfkService : IGameTicker
         if (!Owns(s, state)) return false;
         await ReconcileAsync(s);
         if (!Owns(s, state)) return false; // The old role's kill is obsolete; RewardService also aborts its grant.
-        return s.Combat.AutoBattle && !s.Dead && !s.SceneLoading && !MvpAggro(s)
+        return !s.Dead && !s.SceneLoading && !MvpAggro(s)
             && state.Info.IsHighMagnification && state.Info.HighMultiplierTimeSeconds > 0;
     }
 
@@ -617,17 +722,38 @@ public sealed partial class WildAfkService : IGameTicker
 
     private async Task SettleLazyClockAsync(GameSession s, MonsterUnit monster)
     {
-        if (s.Activities.WildAfk == null || !Unlocked(s) || !Field(s) || !Ordinary(monster)) return; // StageAfkKill stages nothing
+        if (s.Activities.WildAfk is not { } state || !Unlocked(s) || !Field(s) || !Ordinary(monster)) return; // StageAfkKill stages nothing
+        // No new lazy write starts while the kill waits: the settled write's continuation is queued behind the loop's
+        // ticks, and one submitted meanwhile was overtaken by a synchronous durable write in StageAfkKill. With none
+        // starting, one round settles or times out, so the hold ends at staging or, for a kill that never stages, by itself.
+        if (_lazySave.InFlight(s)) state.KillSettlingUntilMs = Now + (long)SettleLimit.TotalMilliseconds + 1000;
         // Bounded: a write that never settles (a stopping loop) leaves the synchronous overtake in StageAfkKill.
         for (int round = 0; round < 3 && _lazySave.InFlight(s); round++)
             try { await _lazySave.WhenSettled(s).WaitAsync(SettleLimit); }
             catch (TimeoutException) { return; }
     }
 
+    /// <summary>Stage C3: a deferred kill's record stays in memory; the role's field checkpoint writes the state as it then
+    /// stands and marks exactly that capture persisted (lazy clock writes are held meanwhile, WildAfkPersistence.Held).</summary>
+    private void JournalPart(GameSession s, State state, FieldGainsJournal journal) => journal.Touch(new("wild_afk", () =>
+    {
+        long version = _lazySave.Version(s), capturedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(state);
+        return (bytes, () =>
+        {
+            if (!Owns(s, state)) return;
+            state.Persisted = bytes;
+            state.LazyMarked = null;
+            _lazySave.PersistedUpTo(s, version, capturedAt);
+        }
+        );
+    }));
+
     private void StageAfkKill(GameSession s, MonsterUnit monster, RewardSettlement settlement,
         IReadOnlyList<(int Entry, int Count)> items, long baseExp, long jobExp)
     {
         settlement.ResetAfkStage?.Invoke();
+        if (s.Activities.WildAfk is { } settling) settling.KillSettlingUntilMs = 0; // a staged kill holds from here on
         if (s.Activities.WildAfk is not { } state || !Unlocked(s) || !Field(s) || !Ordinary(monster)) return;
         var context = s.Owners?.Current ?? throw new InvalidOperationException("AFK kill record requires its role owner.");
         context.AssertRole(s.Role!.Id);
@@ -637,8 +763,11 @@ public sealed partial class WildAfkService : IGameTicker
         // dirty needs no write of its own: it is part of the record written with the reward. (A durable write here on
         // every field kill while Bonus Time runs made each kill wait on SQLite, #484.) The reward awaits an in-flight write
         // first (SettleLazyClockAsync), so this only remains for a write that started meanwhile.
-        if (_lazySave.InFlight(s)) Save(s);
+        // Not while the field journal holds the part: the write in flight was overtaken before the journal took it.
+        if (_lazySave.InFlight(s) && s.FieldGains?.Parts.ContainsKey("wild_afk") != true) Save(s);
         long at = Now;
+        // The record below captures the whole current state: once it commits, every change made so far is durable.
+        long version = _lazySave.Version(s), capturedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         var next = JsonSerializer.Deserialize<State>(JsonSerializer.SerializeToUtf8Bytes(state))!;
         long day = Math.Min(state.DailyEpoch, Epoch(at));
         if (day <= 0) throw new InvalidOperationException("AFK kill has no reconciled day.");
@@ -659,7 +788,7 @@ public sealed partial class WildAfkService : IGameTicker
             record.ItemDropCount[entry] = checked(record.ItemDropCount.GetValueOrDefault(entry) + count);
             next.TotalDrops[entry] = checked(next.TotalDrops.GetValueOrDefault(entry) + count);
         }
-        bool renewMonitor = drops.Length > 0 && s.Combat.AutoBattle && !MvpAggro(s);
+        bool renewMonitor = drops.Length > 0 && !MvpAggro(s);
         byte[] after = JsonSerializer.SerializeToUtf8Bytes(next);
         var priorEnlist = settlement.Enlist;
         var priorApplied = settlement.Applied;
@@ -679,9 +808,12 @@ public sealed partial class WildAfkService : IGameTicker
             if (!Owns(s, state)) return;
             state.Info = next.Info;
             state.TotalDrops = next.TotalDrops;
+            if (renewMonitor) state.LastKillAtMs = at;
+            if (settlement.Deferred && s.FieldGains is { } journal) { JournalPart(s, state, journal); return; }
             state.Persisted = after;
             state.LazyMarked = null;
-            if (renewMonitor) state.LastKillAtMs = at;
+            // Without this the part stayed dirty since before the kill and its 30 s deadline wrote the clock again.
+            _lazySave.PersistedUpTo(s, version, capturedAt);
         };
         settlement.AfkRecordStaged = true;
         state.KillsStaged++;
@@ -710,7 +842,7 @@ public sealed partial class WildAfkService : IGameTicker
         await state.Gate.WaitAsync();
         try
         {
-            if (!Owns(s, state) || s.Dead || s.SceneLoading || !s.Combat.AutoBattle || MvpAggro(s)) return;
+            if (!Owns(s, state) || s.Dead || s.SceneLoading || MvpAggro(s)) return;
             long now = Now;
             await ReconcileCoreAsync(s, now); // the time before counts as it was (a lapsed monitor stays lapsed)
             state.LastKillAtMs = now;
@@ -754,38 +886,48 @@ public sealed partial class WildAfkService : IGameTicker
                 record.ItemDropCount[entry] = record.ItemDropCount.GetValueOrDefault(entry) + count;
                 state.TotalDrops[entry] = state.TotalDrops.GetValueOrDefault(entry) + count;
             }
-            if (drops.Any(d => d.Count > 0) && s.Combat.AutoBattle && !MvpAggro(s)) state.LastKillAtMs = now;
+            if (drops.Any(d => d.Count > 0) && !MvpAggro(s)) state.LastKillAtMs = now;
             await ReconcileCoreAsync(s, now);
         }
         finally { state.Gate.Release(); }
     }
 
-    private readonly HashSet<State> _pendingReconciles = [];
     internal Action<GameSession>? TickAttemptCompletedForTest { get; set; }
-    public void Tick(GameTime time)
+    public TimeSpan Interval => TimeSpan.Zero;
+    public void Tick(GameTime time) => _loop.TickShards(this, time);
+
+    public void Tick(GameTime time, ShardView shard)
     {
-        // Still every session once a second (accrual and suspension follow the clock), each in its own tick.
-        if (_phases.Due(time.Now) is not { } due) return;
-        foreach (var s in _sessions.Players().Where(s => s.Role != null && s.Activities.WildAfk != null && due[SecondPhases.PhaseOf(s)]).ToArray())
+        // Still every player once a second (accrual and suspension follow the clock), each in its own tick by role id.
+        long slot = SessionPhases.SlotOf(time.Now);
+        foreach (var s in shard.Players)
         {
-            var state = s.Activities.WildAfk!;
-            if (!_pendingReconciles.Add(state)) continue;
-            var role = s.Role;
+            if (s.Role is not { } role || s.Activities.WildAfk is not { } state || !SecondDue(role.Id, state, slot)) continue;
+            if (state.ReconcilePending) continue;
+            state.ReconcilePending = true;
             var attachment = s.Attachment;
             var owner = s.Owner;
             bool CurrentTick() => ReferenceEquals(s.Role, role) && ReferenceEquals(s.Activities.WildAfk, state) &&
                 ReferenceEquals(s.Attachment, attachment) &&
                 (_loop.Owners?.IsCurrentAttachedTimer(s, owner, attachment) ?? true);
-            _loop.PostRuntime(async () =>
+            _loop.PostRuntimeOn(s, async () =>
             {
                 try
                 {
                     if (CurrentTick()) await ReconcileAsync(s, CurrentTick);
                 }
-                finally { _pendingReconciles.Remove(state); TickAttemptCompletedForTest?.Invoke(s); }
+                finally { state.ReconcilePending = false; TickAttemptCompletedForTest?.Invoke(s); }
             });
         }
     }
 
-    private readonly SecondPhases _phases = new();
+    /// <summary>Whether the state's second came round; a state first seen is served at once (a new AFK session does not
+    /// wait up to a second for its phase).</summary>
+    private static bool SecondDue(long roleId, State state, long slot)
+    {
+        long served = state.SecondSlot == long.MinValue ? slot - SessionPhases.Second : state.SecondSlot;
+        bool due = SessionPhases.Due(roleId, SessionPhases.Second, slot, ref served);
+        state.SecondSlot = served;
+        return due;
+    }
 }

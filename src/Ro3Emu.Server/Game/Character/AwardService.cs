@@ -68,8 +68,32 @@ public sealed class AwardService(GameData data)
             ? ResolveDirect(session, award)
             : Resolve(session, award, playBookId);
 
+    /// <summary>
+    /// (inferred) AwardConfig 100100087 (MultiverseGroupConfig 100087: free level 27 of BattlePass 200/201 and
+    /// SeasonEveWishConfig 3) puts the preview-only placeholder item 1255010 ("Blue Cards", _iIsUse 0, _iDiscard 0,
+    /// no sell/decompose/storage) directly into _kAward with _iDropPool 0. It is the only AwardConfig row in the
+    /// client data that awards a 1255xxx preview item. Roll unbound Blue Cards from DropGroupConfig 203000 instead
+    /// (the client's regular Blue Card pool: 77 cards of weight 1, excluding the 22 zero-weight Shadow/Sketch cards;
+    /// unbound matches the row's bind 0 and most BattlePass 200 awards).
+    /// </summary>
+    internal const long BlueCardPlaceholderAwardId = 100100087;
+    internal const int BlueCardPlaceholderItemId = 1255010;
+    internal const long BlueCardDropGroupId = 203000;
+
     /// <summary>Resolve a direct AwardConfig ID, used only where BattlePassRewardConfig 9201 names awards directly.</summary>
     public AwardPlan ResolveDirect(GameSession session, long awardId) => ResolveAward(session?.Progress, 0, awardId);
+
+    /// <summary>
+    /// Roll <paramref name="count"/> unbound Blue Cards from DropGroupConfig 203000 when the table holds it (inferred).
+    /// Returns false when the loaded data set omits that group (synthetic fixtures).
+    /// </summary>
+    internal bool TryRollBlueCards(RoleProgress progress, int count, out List<AwardGrant> grants)
+    {
+        grants = [];
+        if (count <= 0 || DropGroupConfig.Get(data, BlueCardDropGroupId).Count == 0) return false;
+        RollGroup(BlueCardDropGroupId, 1_000_000, count, 1, progress, grants);
+        return grants.Count > 0;
+    }
 
     private AwardPlan ResolveAward(RoleProgress? progress, long multiverseGroupId, long awardId, int? serverOpenDay = null)
     {
@@ -85,7 +109,7 @@ public sealed class AwardService(GameData data)
 
         var grants = new List<AwardGrant>();
         if (baseExp > 0) grants.Add(new AwardGrant(BaseExpItem, checked((int)baseExp)));
-        if (row.TryGetProperty("_kAward", out var fixedItems))
+        if (row.TryGetField("_kAward", out var fixedItems))
         {
             if (fixedItems.ValueKind == JsonValueKind.Object && !fixedItems.EnumerateObject().Any()) { /* empty export */ }
             else if (fixedItems.ValueKind != JsonValueKind.Array) throw Fail($"AwardConfig {awardId} has malformed _kAward");
@@ -95,6 +119,12 @@ public sealed class AwardService(GameData data)
                     throw Fail($"AwardConfig {awardId} has malformed fixed tuple");
                 int entry = ExactInt(tuple[0], "item"), count = ExactInt(tuple[1], "count"), bind = ExactInt(tuple[2], "bind");
                 long expiry = tuple.GetArrayLength() == 4 ? ExactLong(tuple[3], "expiry") : 0;
+                if (awardId == BlueCardPlaceholderAwardId && entry == BlueCardPlaceholderItemId)
+                {
+                    if (count <= 0) throw Fail($"AwardConfig {awardId} has invalid placeholder count {count}");
+                    RollGroup(BlueCardDropGroupId, 1_000_000, count, 1, progress, grants);
+                    continue;
+                }
                 ValidateGrant(entry, count, bind, expiry);
                 grants.Add(new AwardGrant(entry, count, bind, expiry));
             }
@@ -110,32 +140,37 @@ public sealed class AwardService(GameData data)
         var pool = data.Row("DropPoolConfig", poolId) ?? throw Fail($"missing DropPoolConfig {poolId}");
         for (int slot = 1; slot <= 16; slot++)
         {
-            if (!pool.TryGetProperty($"_iDropGroup_{slot}", out var tuple) || tuple.ValueKind == JsonValueKind.Object && !tuple.EnumerateObject().Any()) continue;
+            if (!pool.TryGetField($"_iDropGroup_{slot}", out var tuple) || tuple.ValueKind == JsonValueKind.Object && !tuple.EnumerateObject().Any()) continue;
             if (tuple.ValueKind != JsonValueKind.Array || tuple.GetArrayLength() != 4)
                 throw Fail($"DropPoolConfig {poolId} slot {slot} has unresolved tuple");
             long groupId = ExactLong(tuple[0], "drop group");
             int chance = ExactInt(tuple[1], "chance"), rolls = ExactInt(tuple[2], "rolls"), picks = ExactInt(tuple[3], "picks");
             if (groupId <= 0 || chance is < 0 or > 1_000_000 || rolls is < 1 or > 1000 || picks is < 1 or > 1000)
                 throw Fail($"DropPoolConfig {poolId} slot {slot} has unsupported range");
-            var candidates = EligibleRows(groupId, progress);
-            long weight = candidates.Sum(r => new DropGroupConfig(r).Weights);
-            if (weight <= 0) continue;
-            // (inferred) RewardService's current [group,chance-per-million,rolls,picks] interpretation.
-            for (int r = 0; r < rolls; r++)
+            RollGroup(groupId, chance, rolls, picks, progress, grants);
+        }
+    }
+
+    private void RollGroup(long groupId, int chance, int rolls, int picks, RoleProgress? progress, List<AwardGrant> grants)
+    {
+        var candidates = EligibleRows(groupId, progress);
+        long weight = candidates.Sum(r => new DropGroupConfig(r).Weights);
+        if (weight <= 0) return;
+        // (inferred) RewardService's current [group,chance-per-million,rolls,picks] interpretation.
+        for (int r = 0; r < rolls; r++)
+        {
+            if (Random.Shared.NextInt64(1_000_000) >= chance) continue;
+            foreach (var candidate in DropPicks.Distinct(candidates, picks, Random.Shared.NextInt64))
             {
-                if (Random.Shared.NextInt64(1_000_000) >= chance) continue;
-                foreach (var candidate in DropPicks.Distinct(candidates, picks, Random.Shared.NextInt64))
-                {
-                    var drop = new DropGroupConfig(candidate);
-                    int min = checked((int)drop.MinNumber);
-                    int max = checked((int)drop.MaxNumber);
-                    if (min < 1 || max < min) throw Fail($"DropGroupConfig {groupId} has invalid quantity range");
-                    int count = checked((int)Random.Shared.NextInt64(min, (long)max + 1));
-                    int entry = checked((int)drop.DropItem);
-                    int bind = PoolBindType(candidate, groupId);
-                    ValidateGrant(entry, count, bind, 0);
-                    grants.Add(new AwardGrant(entry, count, bind));
-                }
+                var drop = new DropGroupConfig(candidate);
+                int min = checked((int)drop.MinNumber);
+                int max = checked((int)drop.MaxNumber);
+                if (min < 1 || max < min) throw Fail($"DropGroupConfig {groupId} has invalid quantity range");
+                int count = checked((int)Random.Shared.NextInt64(min, (long)max + 1));
+                int entry = checked((int)drop.DropItem);
+                int bind = PoolBindType(candidate, groupId);
+                ValidateGrant(entry, count, bind, 0);
+                grants.Add(new AwardGrant(entry, count, bind));
             }
         }
     }
@@ -156,7 +191,7 @@ public sealed class AwardService(GameData data)
             long min = drop.MinLevelLimit, max = drop.MaxLevelLimit;
             if (progress.Level < min || max > 0 && progress.Level > max) continue;
             if (drop.JobLimit.Length > 0 && !drop.JobLimit.Contains(progress.Career)) continue;
-            if (drop.Row.TryGetProperty("_iJobLimit", out var jobs) && jobs.ValueKind == JsonValueKind.Object && jobs.EnumerateObject().Any())
+            if (drop.Row.TryGetField("_iJobLimit", out var jobs) && jobs.ValueKind == JsonValueKind.Object && jobs.EnumerateObject().Any())
                 throw Fail($"DropGroupConfig {groupId} has unresolved job filter");
             // DropAttenuationConfig scales by the player/monster level gap; an award has no slain monster, so a row
             // with _iAttenuationPlanID drops in full (DropAttenuation, inferred).
@@ -177,7 +212,7 @@ public sealed class AwardService(GameData data)
 
     private static int PoolBindType(JsonElement row, long groupId)
     {
-        if (!row.TryGetProperty("_kIsBindGive", out var value)
+        if (!row.TryGetField("_kIsBindGive", out var value)
             || value.ValueKind == JsonValueKind.Object && !value.EnumerateObject().Any()
             || value.ValueKind == JsonValueKind.Array && value.GetArrayLength() == 0) return 0;
         // (inferred) The supplied [1] with _iBind=0 means a permanent bound terminal item.
@@ -193,7 +228,7 @@ public sealed class AwardService(GameData data)
             throw Fail($"unsupported binding/expiry for item {entry}");
         if (entry is 100 or 101 && (bind != 0 || expiry != 0)) throw Fail("virtual EXP cannot be bound or expire");
         if (item.Type == 1 && (expiry != 0 || bind == 2
-            || bind == 1 && (!item.Row.TryGetProperty("_iTrade", out var trade) || GameData.Number(trade) != 0)))
+            || bind == 1 && (!item.Row.TryGetField("_iTrade", out var trade) || GameData.Number(trade) != 0)))
             throw Fail($"currency {entry} has unsupported binding, expiry, or trade policy");
     }
 
@@ -213,7 +248,7 @@ public sealed class AwardService(GameData data)
     }
 
     private static bool HasValues(JsonElement row, string key) =>
-        row.TryGetProperty(key, out var value) && HasValues(value);
+        row.TryGetField(key, out var value) && HasValues(value);
 
     private static bool HasValues(JsonElement? value) => value is { } v && (v.ValueKind switch
     {
@@ -231,7 +266,7 @@ public sealed class AwardService(GameData data)
 
     private static JsonElement OpenDayRow(JsonElement rows, int openDay, long awardId)
     {
-        (long From, long To) Range(JsonElement row) => row.TryGetProperty("_kServerOpenDay", out var days)
+        (long From, long To) Range(JsonElement row) => row.TryGetField("_kServerOpenDay", out var days)
             && days.ValueKind == JsonValueKind.Array && days.GetArrayLength() >= 2
             ? ((long)(GameData.Number(days[0]) ?? 1), (long)(GameData.Number(days[1]) ?? long.MaxValue))
             : throw Fail($"AwardConfig {awardId} has a row without an open-day range");

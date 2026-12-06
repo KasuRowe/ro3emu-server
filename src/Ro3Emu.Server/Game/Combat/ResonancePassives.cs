@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Romsg;
 using Ro3Emu.Server.Data;
@@ -38,9 +37,10 @@ public sealed partial class ResonancePassives
         public long HuntReadyMs;
     }
 
-    private readonly ConditionalWeakTable<GameSession, State> _states = [];
+    private static readonly SessionSlot<State> StateSlot = new();
     /// <summary>Phantom Thrust's marks on a monster: the casters and until when (the mark's 10000 ms).</summary>
-    private readonly ConditionalWeakTable<MonsterUnit, List<(GameSession Caster, long UntilMs)>> _marks = [];
+    private static readonly UnitSlot<List<(GameSession Caster, long UntilMs)>> MarkSlot = new();
+    private readonly UnitMap<List<(GameSession Caster, long UntilMs)>> _marks = new(MarkSlot);
 
     public ResonancePassives(GameData data, CombatService combat, BuffService buffs, GameLoop loop, CharacterService character,
         SessionRegistry sessions)
@@ -153,7 +153,7 @@ public sealed partial class ResonancePassives
         foreach (var monster in processed)
         {
             if (monster.Hp <= 0) { killed = true; continue; }
-            var marks = _marks.GetOrCreateValue(monster);
+            var marks = _marks.GetOrCreateValue(monster, static () => []);
             marks.RemoveAll(m => m.Caster == s || m.UntilMs < _loop.NowMs);
             marks.Add((s, until));
         }
@@ -221,7 +221,7 @@ public sealed partial class ResonancePassives
         float distance = MathF.Sqrt((action.Origin.X - target.Pos.X) * (action.Origin.X - target.Pos.X)
             + (action.Origin.Z - target.Pos.Z) * (action.Origin.Z - target.Pos.Z));
         if (!target.Template.IsBoss && distance <= Arg(EmblemService.CoordinatedHunt, 0)) return;
-        var state = _states.GetOrCreateValue(s);
+        var state = s.GetOrCreateSlot(StateSlot);
         if (state.HuntReadyMs > _loop.NowMs) return;
         state.HuntReadyMs = _loop.NowMs + (long)(Arg(EmblemService.CoordinatedHunt, 2) * 1000);
         if (_combat.ModeRow(s, WolfFollowerCharge, 1) is not { } charge) return;
@@ -235,7 +235,7 @@ public sealed partial class ResonancePassives
     /// </summary>
     private async Task EnsembleAsync(GameSession s)
     {
-        var state = _states.GetOrCreateValue(s);
+        var state = s.GetOrCreateSlot(StateSlot);
         if (++state.EnsembleCasts < Math.Max(1, (int)Desc(EmblemService.ElementalEnsemble, 0))) return;
         state.EnsembleCasts = 0;
         int most = (int)Desc(EmblemService.ElementalEnsemble, 1);

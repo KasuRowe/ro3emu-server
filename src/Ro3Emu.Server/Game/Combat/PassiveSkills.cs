@@ -16,7 +16,7 @@ namespace Ro3Emu.Server.Game;
 /// skill's damage in CombatService.Passives; the mount passives (Riding, Dragon Training, Wolf Taming, Wolf's Fang) are
 /// RidingEffects; Sight Sprout's detection is CombatService.Stealth.
 /// </summary>
-public sealed class PassiveSkills : IGameTicker
+public sealed class PassiveSkills : IShardTicker
 {
     private const int HolySpiritSurgeGroup = 14312;
     private const int DoubleHolyLight = 14311, Judex = 14309, EnchantBlade = 11313, EnergyCoat = 12003,
@@ -43,7 +43,7 @@ public sealed class PassiveSkills : IGameTicker
     private readonly GameLoop _loop;
     private readonly SessionRegistry _sessions;
     private readonly TeamService _teams;
-    private readonly ConditionalWeakTable<GameSession, State> _states = [];
+    private static readonly SessionSlot<State> StateSlot = new();
 
     private sealed class State
     {
@@ -54,7 +54,6 @@ public sealed class PassiveSkills : IGameTicker
 
     // A test can fix each ten-thousandth roll without changing the production probability.
     internal Func<int, int> Roll { get; set; } = bound => Random.Shared.Next(bound);
-    private TimeSpan _lastTick;
 
     public PassiveSkills(GameData data, CombatService combat, BuffService buffs, CharacterService character, SceneService scenes,
         SkillService skills, GameLoop loop, SessionRegistry sessions, TeamService teams)
@@ -99,7 +98,7 @@ public sealed class PassiveSkills : IGameTicker
 
     private bool Ready(GameSession s, int group, long cooldownMs)
     {
-        var ready = _states.GetOrCreateValue(s).ReadyAt;
+        var ready = s.GetOrCreateSlot(StateSlot).ReadyAt;
         long now = _loop.NowMs;
         if (ready.GetValueOrDefault(group) > now) return false;
         ready[group] = now + cooldownMs;
@@ -181,15 +180,17 @@ public sealed class PassiveSkills : IGameTicker
     }
 
     /// <summary>Psychokinetic Astral Body generates its bodies every ${1} seconds, in and out of combat (inferred).</summary>
-    public void Tick(GameTime time)
+    public TimeSpan Interval { get; } = TimeSpan.FromMilliseconds(100);
+
+    public void Tick(GameTime time) => _loop.TickShards(this, time);
+
+    public void Tick(GameTime time, ShardView shard)
     {
-        if (time.Now - _lastTick < TimeSpan.FromMilliseconds(100)) return;
-        _lastTick = time.Now;
         long now = _loop.NowMs;
-        foreach (var s in _sessions.All())
+        foreach (var s in shard.Sessions)
         {
-            if (s.Role is not { } role || s.Dead || s.SceneLoading || AstralBodies(s) is not { EveryMs: > 0 } bodies) continue;
-            var state = _states.GetOrCreateValue(s);
+            if (s.Role is not { } role || s.Dead || s.SceneLoading || Bots.BotBrain.Sleeps(s) || AstralBodies(s) is not { EveryMs: > 0 } bodies) continue;
+            var state = s.GetOrCreateSlot(StateSlot);
             if (state.NextAstralMs == 0) state.NextAstralMs = now + bodies.EveryMs;
             if (now < state.NextAstralMs) continue;
             // Keep the cadence: a body on time counts from when it was due, not from this tick.
@@ -206,7 +207,7 @@ public sealed class PassiveSkills : IGameTicker
     private async Task OnTakenAsync(MonsterUnit attacker, GameSession s, long damage)
     {
         if (damage <= 0 || s.Role == null || s.Dead) return;
-        _states.GetOrCreateValue(s).LastHitMs = _loop.NowMs;
+        s.GetOrCreateSlot(StateSlot).LastHitMs = _loop.NowMs;
         // Energy Coat: "When you take damage, gain [Energy Coat] for ${1} sec., increasing your damage reduction by ${2}%.
         // Cooldown: ${3} sec." _kLogicData [the reduction buff, ms, piles].
         if (Learned(s, EnergyCoat) is { Skill: var coat, Own: { LogicData: [var buff, var ms, ..] } }
@@ -230,9 +231,10 @@ public sealed class PassiveSkills : IGameTicker
         {
             var role = s.Role;
             long quiet = (long)(Value(prayer.DescData, 4) * 1000);
-            _loop.ScheduleRuntime(TimeSpan.FromMilliseconds(quiet + 50), async () =>
+            // On the session's loop, even if it changed maps meanwhile (stage E1).
+            _loop.ScheduleRuntimeFor(s, TimeSpan.FromMilliseconds(quiet + 50), async () =>
             {
-                if (ReferenceEquals(s.Role, role) && !s.Dead && _loop.NowMs - _states.GetOrCreateValue(s).LastHitMs >= quiet)
+                if (ReferenceEquals(s.Role, role) && !s.Dead && _loop.NowMs - s.GetOrCreateSlot(StateSlot).LastHitMs >= quiet)
                     await PrayerShieldAsync(s);
             });
         }
@@ -306,7 +308,9 @@ public sealed class PassiveSkills : IGameTicker
     /// <summary>
     /// Wood Spirit's Blessing: "when you take lethal damage, you gain one chance to [Respawn]. When triggered, you recover
     /// ${2}% Life and enter the [Withered] state for ${3} minutes. During this time, [Respawn] cannot trigger again." The
-    /// own row's _kLogicData[0] (240000 ms) is the Withered time.
+    /// own row's _kLogicData[0] (240000 ms) is the Withered time, and [Withered] is BuffConfig 1439701 (_iName "枯萎", the
+    /// English "Decay": "Already protected by the Sacred Tree Spirit. Cannot be triggered again."), shown for that time.
+    /// The own row 1430701 is the blessing itself ("granting one chance to Instant respawn"), not the lockout.
     /// </summary>
     private async Task<bool> WoodSpiritsBlessingAsync(GameSession s)
     {
@@ -314,6 +318,9 @@ public sealed class PassiveSkills : IGameTicker
             || !Ready(s, WoodSpiritsBlessing, withered)) return false;
         var stats = _character.Stats(s);
         await _character.SetHpSpAsync(s, Math.Max(1, (long)(stats[AttrMaxHp] * Value(blessing.DescData, 1) / 100)), null);
+        if (s.Role != null) await _buffs.AddAsync(s, WitheredBuff, (int)withered, s.Role.Id);
         return true;
     }
+
+    private const int WitheredBuff = 1439701;
 }

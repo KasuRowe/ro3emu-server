@@ -13,9 +13,13 @@ public readonly partial record struct SkillConfig(JsonElement Row)
     [ConfigField("_iActivateCondition")] public partial long ActivateCondition { get; }
     [ConfigField("_iAffectByArrow")] public partial long AffectByArrow { get; }
     [ConfigField("_iAutoAssembly")] public partial long AutoAssembly { get; }
+    /// <summary>1: auto battle may cast the skill (Lua_CFG_SkillConfig.CanSkillAutoUse).</summary>
+    [ConfigField("_iAutoUse")] public partial long AutoUse { get; }
     [ConfigField("_iBasicType")] public partial long BasicType { get; }
     [ConfigField("_iCD")] public partial long Cd { get; }
     [ConfigField("_iCdModeGroup")] public partial long CdModeGroup { get; }
+    /// <summary>enum_ChantMoveEffectType: 0 Lock, 1 UnLock, 2 WalkUnLock (may the caster walk while chanting).</summary>
+    [ConfigField("_iChantMoveEffect")] public partial long ChantMoveEffect { get; }
     [ConfigField("_iChantFix")] public partial long ChantFix { get; }
     [ConfigField("_iChantVar")] public partial long ChantVar { get; }
     [ConfigField("_iDescription")] public partial JsonElement? Description { get; }
@@ -87,6 +91,8 @@ public readonly partial record struct SkillConfig(JsonElement Row)
     [ConfigField("_kMultiverseArray")] public partial long[] MultiverseArray { get; }
     [ConfigField("_kPreSkillRequired")] public partial long[][] PreSkillRequired { get; }
     [ConfigField("_kRange")] public partial long[] Range { get; }
+    /// <summary>The auto battle's behaviour tree (BehaviorTree/trees/&lt;name&gt;.lua); empty: never auto-cast.</summary>
+    [ConfigField("_kAutoAttackAI")] public partial string AutoAttackAI { get; }
     [ConfigField("_kScriptLogic")] public partial string ScriptLogic { get; }
     [ConfigField("_kShowDmg")] public partial long[] ShowDmg { get; }
     [ConfigField("_kSkillHighParam", Optional = true)] public partial JsonElement? SkillHighParam { get; }
@@ -144,7 +150,7 @@ public readonly partial record struct SkillConfig(JsonElement Row)
 
     /// <summary>This row dealing exactly this damage to each target (CombatService.MonsterHitDamage's fixed hit: no ratio,
     /// defense, element, crit or damage attribute), everything else kept.</summary>
-    public bool IsFixedHit => Row.TryGetProperty("_ro3GuardianFixedHit", out _);
+    public bool IsFixedHit => Row.TryGetField("_ro3GuardianFixedHit", out _);
 
     public JsonElement AsFixedHit(long damage)
     {

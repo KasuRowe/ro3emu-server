@@ -96,13 +96,17 @@ public sealed partial class ActivityPassService
         .Where(r => GameData.Int(r, "_iTaskType") == 1 && GameData.Int(r, "_iTaskID") is >= 10_100_000 and < 10_200_000)
         .Select(r => GameData.Int(r, "_iTaskID")).GroupBy(id => id / 1000).Select(g => g.Max())];
 
+    // Shared by every kill: PassEvent only reads them.
+    private static readonly (PassGoal Goal, long Count)[] SoloKillProgress = [(PassGoal.Kills, 1)];
+    private static readonly (PassGoal Goal, long Count)[] PartyKillProgress = [(PassGoal.Kills, 1), (PassGoal.PartyKills, 1)];
+
     private void InitializePassPlay(CombatService combat, DungeonService dungeons, MvpService mvps, TaskService tasks,
         ChatService chat)
     {
         combat.Killed.Subscribe((s, _) =>
         {
             bool party = _teams.MembersOf(s.Role!.Id).Count > 1;
-            PassEvent(s, party ? [(PassGoal.Kills, 1), (PassGoal.PartyKills, 1)] : [(PassGoal.Kills, 1)], kills: 1);
+            PassEvent(s, party ? PartyKillProgress : SoloKillProgress, kills: 1);
             return Task.CompletedTask;
         });
         dungeons.Completed.Subscribe((s, _, _) => { PassEvent(s, [(PassGoal.Dungeons, 1)], dungeons: 1); return Task.CompletedTask; });
@@ -171,6 +175,8 @@ public sealed partial class ActivityPassService
         long mvps = 0, long quest = 0)
     {
         if (!_passPlay || session.Role == null || !session.Activities.ActivitiesReady) return;
+        // Most kills after the daily cap change nothing: no clone, gate or detached task for them.
+        if (kills > 0 && dungeons == 0 && mvps == 0 && quest == 0 && KillChangesNothing(session, progress, kills)) return;
         // Detached: the event often fires inside another owned operation; the activity gate then admits the role and its
         // lifecycle itself once that operation is done.
         var role = session.Role;
@@ -180,6 +186,33 @@ public sealed partial class ActivityPassService
             try { await PassEventAsync(session, progress, kills, dungeons, mvps, quest); }
             catch (OperationCanceledException) { } // the role left meanwhile
         });
+    }
+
+    /// <summary>
+    /// Whether PassProgressCoreAsync would leave the pass play state of a kill-only event as it is: the day and week are
+    /// already rolled, no daily activity was gained, the daily kill EXP is capped, every challenge the kill counts for is
+    /// done (or not today's), and no earlier progress waits to be saved (Unsaved). Read on the loop without the gate: a
+    /// wrong "changes" only takes the full path.
+    /// </summary>
+    private bool KillChangesNothing(GameSession session, (PassGoal Goal, long Count)[] progress, long kills)
+    {
+        if (session.Activities.ActivityRuntime?.PassPlay is not { } play || play.Unsaved > 0 || session.Progress == null) return false;
+        var (day, week) = PassPeriod(_clock.GetLocalNow());
+        if (play.Day != day || play.Week != week || play.LastPlayedDay != day) return false;
+        if (session.Progress.Currency.GetValueOrDefault(Liveness) != play.LivenessSeen) return false;
+        if (kills > 0 && play.KillExpToday < KillExpDailyCap) return false;
+        // Plain loops: this runs on every kill after the cap.
+        foreach (var (goal, _) in progress)
+        {
+            foreach (var c in DailyChallenges)
+                if (c.Goal == goal && play.Daily.Contains(c.Id) && !play.DailyDone.Contains(c.Id)) return false;
+            foreach (var c in WeeklyChallenges)
+                if (c.Goal == goal && !play.WeeklyDone.Contains(c.Id)) return false;
+        }
+        foreach (var c in WeeklyChallenges)
+            if (c.Goal == PassGoal.LoginDays && !play.WeeklyDone.Contains(c.Id) && play.WeeklyProgress.GetValueOrDefault(c.Id) >= c.Target)
+                return false;
+        return true;
     }
 
     private async Task PassEventAsync(GameSession session, (PassGoal Goal, long Count)[] progress, long kills, long dungeons,
@@ -239,10 +272,13 @@ public sealed partial class ActivityPassService
         long challengeExp = 0;
         foreach (var (goal, count) in progress)
         {
-            dirty = true;
+            // Only a challenge that moves makes the state dirty: once the kill challenges are done a kill changes nothing
+            // (and KillChangesNothing then skips the event before it gets here).
             foreach (var c in DailyChallenges.Where(c => c.Goal == goal && play.Daily.Contains(c.Id) && !play.DailyDone.Contains(c.Id)))
             {
-                long now = play.DailyProgress[c.Id] = Math.Min(c.Target, play.DailyProgress.GetValueOrDefault(c.Id) + count);
+                long was = play.DailyProgress.GetValueOrDefault(c.Id);
+                long now = play.DailyProgress[c.Id] = Math.Min(c.Target, was + count);
+                dirty |= now != was;
                 if (now < c.Target) continue;
                 play.DailyDone.Add(c.Id);
                 challengeExp += PassDailyReward;
@@ -250,7 +286,9 @@ public sealed partial class ActivityPassService
             }
             foreach (var c in WeeklyChallenges.Where(c => c.Goal == goal && !play.WeeklyDone.Contains(c.Id)))
             {
-                long now = play.WeeklyProgress[c.Id] = Math.Min(c.Target, play.WeeklyProgress.GetValueOrDefault(c.Id) + count);
+                long was = play.WeeklyProgress.GetValueOrDefault(c.Id);
+                long now = play.WeeklyProgress[c.Id] = Math.Min(c.Target, was + count);
+                dirty |= now != was;
                 if (now < c.Target) continue;
                 play.WeeklyDone.Add(c.Id);
                 challengeExp += PassWeeklyReward;
@@ -298,7 +336,9 @@ public sealed partial class ActivityPassService
         {
             // Progress alone is kept on the session and saved with the next commit; every tenth change is saved now,
             // as a plain role blob like the activity calendar: it moves no asset, so it has no economy receipt.
-            if (!dirty) return;
+            if (!dirty || session.FieldGains is { Abandoned: true }) return;
+            // Stage C3.3: the role's field checkpoint already writes this part; it takes the change with it.
+            if (session.FieldGains?.Parts.ContainsKey("activity_runtime") == true) { session.Activities.ActivityRuntime = runtime; return; }
             if (++play.Unsaved < 10) { session.Activities.ActivityRuntime = runtime; return; }
             play.Unsaved = 0;
             play.Sequence++;
@@ -308,16 +348,70 @@ public sealed partial class ActivityPassService
             foreach (var notice in notices) await GmCommands.ReplyAsync(session, notice);
             return;
         }
+        if (kills > 0 && dungeons == 0 && mvps == 0 && quest == 0 && livenessGained == 0 && challengeExp == 0 && notices.Count == 0
+            && grants is [{ Entry: PassExpCurrency, Count: > 0 } passExp] && await TryDeferPassExpAsync(session, runtime, passExp.Count))
+            return;
         play.Unsaved = 0;
         play.Sequence++;
         // The Pass EXP of a kill alone waits with the kill's own held bag sync (KillBagSync, #708).
         bool killOnly = kills > 0 && challengeExp == 0 && grants.All(g => g.Entry == PassExpCurrency);
-        int result = await _activities.CommitAsync(session, session.Activities.NewActivities!.Clone(), extra: grants, runtime: runtime,
+        // The levels the EXP reaches go into this commit; ReconcilePassAsync below then has nothing left to write (2 commits, not 3).
+        var next = session.Activities.NewActivities!.Clone();
+        FoldPassLevels(session, next, runtime, grants);
+        int result = await _activities.CommitAsync(session, next, extra: grants, runtime: runtime,
             source: string.Create(CultureInfo.InvariantCulture, $"pass/play/{role}/{play.Day}/{play.Sequence}"),
             holdKillBagSync: killOnly);
         if (result != 0) { _log.LogWarning("Pass progress for role {Role} not saved: {Result}", role, result); return; }
         if (grants.Count > 0) await ReconcilePassAsync(session);
         foreach (var notice in notices) await GmCommands.ReplyAsync(session, notice);
+    }
+
+    /// <summary>
+    /// Stage C3.3: a kill's Pass EXP and nothing else joins the role's open field journal when it only moves pass levels
+    /// in place (no reset, activation, cost or pass reaching its last level, whose follow-ups are written elsewhere).
+    /// The gate is released before the caller falls back to its own commit.
+    /// </summary>
+    private async Task<bool> TryDeferPassExpAsync(GameSession session, ActivityRuntimeState runtime, int exp)
+    {
+        if (_character.FieldCheckpoints is not { } checkpoints || session.FieldGains is not { Dirty: true }) return false;
+        bool deferred;
+        using (await CharacterService.LockAsync(session, flush: false))
+        {
+            AwardGrant[] grants = [new(PassExpCurrency, exp)];
+            if (session.Progress == null || session.Activities.NewActivities == null || !PassFoldIsPlain(session, grants)) return false;
+            var next = session.Activities.NewActivities.Clone();
+            FoldPassLevels(session, next, runtime, grants);
+            deferred = checkpoints.TryDeferPassExp(session, PassExpCurrency, exp, () =>
+            {
+                session.Progress.Currency[PassExpCurrency] = checked(session.Progress.Currency.GetValueOrDefault(PassExpCurrency) + exp);
+                session.Activities.NewActivities = next;
+                session.Activities.ActivityRuntime = runtime;
+            });
+        }
+        if (!deferred) return false;
+        if (_character.KillBags?.Defer(session) != true) await _character.SyncItemsAsync(session); // the 132 balance
+        // The floating reward the award path shows for it (31322, manifest type 1).
+        var notice = new Romsg.GetRewardNotify { TargetUid = session.Role?.Id ?? 0, RewardType = { 1 } };
+        notice.Rewards.Add(_character.ItemInfo(new Accounts.InvItem { Entry = PassExpCurrency, Stack = exp }));
+        await session.SendGameAsync(CharacterService.GetRewardNotify, notice);
+        await _activities.SyncAsync(session);
+        return true;
+    }
+
+    /// <summary>Whether a grant's pass EXP only moves pass levels in place (FoldPassLevels writes nothing elsewhere).</summary>
+    private bool PassFoldIsPlain(GameSession session, IReadOnlyList<AwardGrant> grants)
+    {
+        foreach (long activityId in PassIds)
+        {
+            if (PassConfig(activityId) is not { } config) continue;
+            var pass = new Data.Config.BattlePassConfig(config);
+            long granted = grants.Where(g => g.Entry == pass.ExpCurrencyId).Sum(g => (long)g.Count);
+            if (granted <= 0 || PlanPassLevel(session, activityId, granted) is not { } plan) continue;
+            int max = checked((int)pass.MaxLevel);
+            int level = session.Activities.NewActivities!.ActivityInfo[activityId].ActivityParam.BattlePass.Level;
+            if (plan.Reset || plan.Activate || plan.Costs.Length > 0 || plan.Level >= max && level < max) return false;
+        }
+        return true;
     }
 
     private IEnumerable<AwardGrant> OverflowChest(GameSession session, long passId)

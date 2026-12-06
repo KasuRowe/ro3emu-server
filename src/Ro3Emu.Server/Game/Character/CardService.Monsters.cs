@@ -30,7 +30,8 @@ public sealed partial class CardService
     {
         if (npc <= 0 || _data.Row("NPCConfig", npc) is not { } row || GameData.Int(row, "_iWildMonsters") != 1) return false;
         if (!library.Monsters.TryGetValue(npc, out var entry)) library.Monsters[npc] = entry = new LibraryMonsterInfo { MonsterId = npc };
-        if (entry.KillCount < int.MaxValue) entry.KillCount++;
+        else if (entry.KillCount == int.MaxValue) return false; // saturated: nothing changes
+        entry.KillCount++;
         return true;
     }
 
@@ -47,7 +48,7 @@ public sealed partial class CardService
                 : entry.Unlock ? ErrorCodes.AlreadyUnlocked
                 : await CommitMonsterUnlockAsync(session, (int)req.MonsterId);
         }
-        if (result == 0) await CharacterService.SyncAsync(session, LibrarySync, session.Profile.Library!.Clone());
+        if (result == 0) await CharacterService.SyncAsync(session, LibrarySync, session.Profile.Library!);
         await session.SendGameAsync(LibraryMonsterUnlock, new LibraryMonsterUnlockResp { Result = result });
     }
 

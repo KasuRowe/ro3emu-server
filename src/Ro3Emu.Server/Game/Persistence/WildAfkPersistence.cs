@@ -32,8 +32,11 @@ public sealed class WildAfkPersistence : LazyRolePart
     protected override State? Get(GameSession s) => s.WildAfkPart;
     protected override void Set(GameSession s, State state) => s.WildAfkPart = state;
     protected override bool Eligible(GameSession s) => s.Role != null && s.Activities.WildAfk != null;
-    protected override bool Held(GameSession s) => s.Activities.WildAfk is { KillsStaged: > 0 } state
-        && _loop.NowMs - state.KillStagedAtMs < KillStageHoldMs;
+    protected override bool Held(GameSession s) => s.Activities.WildAfk is { } state
+        && (state.KillsStaged > 0 && _loop.NowMs - state.KillStagedAtMs < KillStageHoldMs || _loop.NowMs < state.KillSettlingUntilMs
+            || _loop.NowMs < state.ResetHoldUntilMs || state.CheckpointInFlight
+            // Stage C3: the role's field checkpoint writes the clock with the deferred kills' records (no time limit).
+            || s.FieldGains?.Parts.ContainsKey("wild_afk") == true);
 
     protected override Func<long, long, long, Task<bool>> Capture(GameSession s)
     {

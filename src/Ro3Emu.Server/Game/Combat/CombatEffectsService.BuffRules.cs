@@ -160,7 +160,8 @@ public sealed partial class CombatEffectsService
         var defender = MonsterFighter(m);
         long amount = PeriodicAmount(attacker, defender, rule, buff.PileCount);
         long before = m.Hp;
-        m.Hp = Math.Max(0, before - amount);
+        amount = m.Wound(amount);
+        if (amount == 0 && m.Invulnerable) return; // a protected unit: no tick to show
         bool lethal = m.Hp == 0; // reserved before the awaited settlement, like a skill hit
         try
         {
@@ -181,7 +182,7 @@ public sealed partial class CombatEffectsService
                 DamageSourceId = role.Id, DamageTargetId = m.Uid, DamageValue = amount, BuffId = buff.ConfigId,
             });
             if (m.Hp == 0 && !m.DeathDurable) return; // another hit is still committing that death
-            await _world.ToUnitViewersAsync(m, AoiAttrChange, MonsterService.Hp(m));
+            if (m.Hp > 0) await _world.ToUnitViewersAsync(m, AoiAttrChange, MonsterService.Hp(m)); // HP 0: KillAsync
             await FightingAsync(m);
             if (m.Hp > 0)
             {
@@ -189,10 +190,11 @@ public sealed partial class CombatEffectsService
                 return;
             }
             if (!lethal) return;
-            _log.LogInformation("{Name} killed {Monster} ({Npc}) with {Buff}", role.Name, m.Uid, m.Template.NpcId, buff.ConfigId);
+            if (_log.IsEnabled(LogLevel.Debug)) _log.LogDebug("{Name} killed {Monster} ({Npc}) with {Buff}", role.Name, m.Uid, m.Template.NpcId, buff.ConfigId);
             await _monsters.KillAsync(m);
-            foreach (var other in _sessions.All().Where(o => o.Attack?.Target == m))
+            foreach (var other in _sessions.AttackersOf(m))
             {
+                if (!ReferenceEquals(other.Attack?.Target, m)) continue; // retargeted while an earlier send waited
                 other.Attack = null;
                 await other.SendGameAsync(SkillEnd, new SkillEndNotify
                 {
@@ -219,7 +221,7 @@ public sealed partial class CombatEffectsService
     private async Task PeriodicHealAsync(GameSession p, BuffService.PeriodicEffect effect, ActiveBuff buff)
     {
         if (p.Role == null || p.Role.Id != effect.TargetId || p.Progress == null) return;
-        using var held = await CharacterService.Lock(p);
+        using var held = await CharacterService.LockAsync(p, flush: false); // HP only: no field checkpoint
         if (p.Role == null || p.Role.Id != effect.TargetId || p.Dead || p.SceneLoading) return;
         var rule = effect.Rule;
         var stats = _character.Stats(p);

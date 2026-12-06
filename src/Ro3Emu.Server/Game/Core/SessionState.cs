@@ -9,9 +9,13 @@ public sealed class SessionCombatState
     public Dictionary<(int Group, int Mode), long> SkillModeCds { get; } = [];
     public CombatService.ProtocolState SkillProtocol { get; set; } = new();
     public long LastCombatMs { get; set; }
+    /// <summary>The last regeneration phase slot served for the role (CombatService.TickRegen); MinValue until seen.</summary>
+    public long RegenSlot { get; set; } = long.MinValue;
     /// <summary>Buff-owned portions of 2701/2702/2711; 2701 also contains CombatService's fighting bit.</summary>
     public ulong BuffStatusBits { get; set; }
     public ulong ForbiddenBits { get; set; }
+    /// <summary>Until when a Lock skill (_bMovement 0) holds its caster in place: Walk is sent in 2702 meanwhile.</summary>
+    public long CastWalkLockUntilMs { get; set; }
     public ulong StaggerBits { get; set; }
     public HashSet<int> ForbiddenOrdinals { get; } = [];
     /// <summary>Transient configured energy meters; BuffService sends each change as 31334.</summary>
@@ -133,7 +137,7 @@ public sealed class SessionActivityState(TimeProvider clock)
         }
     }
     /// <summary>When this login's cutscene began; 0 when one was only restored from the saved state.</summary>
-    public long CutSceneSinceMs { get; private set; }
+    public long CutSceneSinceMs { get; internal set; }
     /// <summary>Achievements / Trophy (AUTO_SYNC 5019); AchievementService.</summary>
     public Romsg.DBRoleAchievementInfo? Achievements { get; set; }
     public AchievementService.RuntimeState? AchievementRuntime { get; set; }
@@ -244,6 +248,8 @@ public sealed class SessionSocialState
     public Romsg.DBEmojiInfo? EmojiInfo { get; set; }
     /// <summary>The emote or sitting in progress (state 17 Prepare or 14 Play); runtime only, gone at logout.</summary>
     public EmojiService.Emote? Emote { get; set; }
+    /// <summary>The tick slot of this player's last emote unlock recheck (EmojiService, SessionPhases).</summary>
+    internal long EmoteUnlockSlot { get; set; } = long.MinValue;
     /// <summary>Last accepted emote request (PerformanceConfig._iPerformanceCD).</summary>
     public long LastEmoteRequestMs { get; set; }
     /// <summary>Tavern Star Power, active days and today's time in a room (5043, role blob "barroom"); TavernService.</summary>

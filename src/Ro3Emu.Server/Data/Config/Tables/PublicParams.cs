@@ -71,6 +71,7 @@ public readonly partial record struct PublicParams(IReadOnlyDictionary<string, J
     [ConfigConstant("CampFireHenshinSkill")] public partial long? CampFireHenshinSkill { get; }
     [ConfigConstant("CampFireHenshinTimeout")] public partial long? CampFireHenshinTimeout { get; }
     [ConfigConstant("CampfireBubbleRewardLimit")] public partial long? CampfireBubbleRewardLimit { get; }
+    [ConfigConstant("CampfireFireBossStage")] public partial long? CampfireFireBossStage { get; }
     [ConfigConstant("CampfireMaxSeedNum")] public partial long? CampfireMaxSeedNum { get; }
     [ConfigConstant("CampfireMonsterLimit")] public partial long? CampfireMonsterLimit { get; }
     [ConfigConstant("ChickenBagLimit")] public partial long? ChickenBagLimit { get; }
@@ -263,6 +264,7 @@ public readonly partial record struct PublicParams(IReadOnlyDictionary<string, J
     [ConfigConstant("TotemAttrLimits")] public partial long[][]? TotemAttrLimits { get; }
     [ConfigConstant("TotemComposeAttrRange")] public partial long[]? TotemComposeAttrRange { get; }
     [ConfigConstant("TotemCurrencyExp")] public partial long[][]? TotemCurrencyExp { get; }
+    [ConfigConstant("TotemIfGem")] public partial long[][]? TotemIfGem { get; }
     [ConfigConstant("TotemHoleUnlockLv")] public partial long[]? TotemHoleUnlockLv { get; }
     [ConfigConstant("TotemQualityExp")] public partial long[][]? TotemQualityExp { get; }
     [ConfigConstant("TotemReAttrItem")] public partial long[][]? TotemReAttrItem { get; }

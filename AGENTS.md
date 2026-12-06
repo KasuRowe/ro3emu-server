@@ -26,10 +26,20 @@ client cannot establish is marked `(inferred)` where it is implemented. Never pr
 ## Code
 
 - Game state changes only on the game loop (`GameLoop`). Persist first, then change the in-memory state from the
-  commit callback.
+  commit callback. The few things saved later (role parts saved through `LazyRolePart`: position, settings, Bonus
+  Time; the plain gains of ordinary field kills through the role's field checkpoint) are listed in
+  [architecture](docs/architecture.md#commit-before-reply). A write of a role's inventory, progress or a part the field
+  checkpoint carries (`wild_afk`, `area_concur`, `library`, `new_activities`, `activity_runtime`) outside
+  `CharacterService.LockAsync` takes `FieldGainsService.HoldAsync` before it copies the state it writes; `AccountStore`
+  refuses one that does not.
+- Give every new message route the narrowest `RouteAdmission` that is correct (`Role`, `Account`, `Runtime`, or
+  `Economic` when the handler reserves for itself). An undeclared route runs under the realm-wide `Realm` key and
+  holds back every other player while it runs. Don't add synchronous database calls (`ReadSync`, `WriteSync`) on
+  the loop. [Architecture](docs/architecture.md) explains the loop, reservations and the writer.
 - Mutable state belongs to a host instance (a service, `AccountStore`), never to a `static` field: tests run several
-  hosts in one process. The only process-wide state is diagnostic: `MessageCoverage`, the SQLite trace hooks of
-  `SqliteMetrics` (native callbacks) and the GC event listener.
+  hosts in one process. The only process-wide state is diagnostic (`MessageCoverage`, the SQLite trace hooks of
+  `SqliteMetrics` (native callbacks) and the GC event listener) plus the field index of `JsonFields`, a weak table
+  keyed by each host's own config documents.
 - The field names of a `DbPlan` and of the values it holds are written into receipts. Don't rename or move them:
   `ReceiptFieldNamesTests` fails, and an operation recorded before the change would refuse its replay.
 - Validate every client request against the configuration and refuse it with an `ErrorCodes` value.

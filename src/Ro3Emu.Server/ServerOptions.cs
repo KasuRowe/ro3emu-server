@@ -85,6 +85,13 @@ public sealed class ServerOptions
     public bool GuildOverheadAllMaps { get; set; }
 
     /// <summary>
+    /// The zlib level of everything the gates send. Fastest by default: on the test server (60 fighters, 2.12) it took
+    /// 17% less process CPU than Optimal for 16% more outbound traffic, the game loop unchanged (the deflate runs on the
+    /// connections' writers). A host that pays for its traffic sets Optimal or SmallestSize; the client inflates any level.
+    /// </summary>
+    public System.IO.Compression.CompressionLevel OutboundCompression { get; set; } = System.IO.Compression.CompressionLevel.Fastest;
+
+    /// <summary>
     /// The HP and SP a player meditating out of combat (emote 10001) recovers per tick, in percent of its normal recovery.
     /// 100, the original, by default: the client gives meditation no recovery of its own (#633), so anything above is the
     /// server's choice. Accepted from 100 to 1000.
@@ -367,6 +374,15 @@ public sealed class ServerOptions
     public PartyExpShareOptions PartyExpShare { get; set; } = new();
 
     /// <summary>
+    /// Field-kill checkpoints (Ro3Emu:FieldKillCheckpoint, architecture stage C, inferred server tuning): an ordinary field
+    /// kill that only adds stackable drops, currencies and EXP without a level change applies in memory at once and is
+    /// written with the role's other such kills in one receipt every <see cref="FieldKillCheckpointOptions.IntervalMs"/>.
+    /// A hard crash can lose that window; every trade, award, level change and logout writes it first. On by default;
+    /// Ro3Emu__FieldKillCheckpoint__Enabled=false writes every kill on its own (each with its own receipt).
+    /// </summary>
+    public FieldKillCheckpointOptions FieldKillCheckpoint { get; set; } = new();
+
+    /// <summary>
     /// (inferred) Star Cores drop for roles with the Astral Level open (ParagonService.StarCoreDrops). The client data gives
     /// them no source; false turns the reconstructed drop off.
     /// </summary>
@@ -407,6 +423,20 @@ public sealed class ServerOptions
     /// "!testing" changes them in memory.
     /// </summary>
     public TestingOptions Testing { get; set; } = new();
+
+    /// <summary>The split of the game loop (stage E). Off by default.</summary>
+    public LoopOptions Loops { get; set; } = new();
+}
+
+/// <summary>
+/// The split of the game loop into a world loop and map loops (stage E of the architecture plan). Today every "loop" is
+/// the one game loop thread: with <see cref="MapLoops"/> above 0 the server only places maps on logical map loops and
+/// counts work that touches a session another loop would own (/ro3emu/metrics/shards). Nothing behaves differently.
+/// </summary>
+public sealed class LoopOptions
+{
+    /// <summary>Logical map loops; 0 (default) turns the accounting off. Accepted from 0 to 64.</summary>
+    public int MapLoops { get; set; }
 }
 
 /// <summary>
@@ -427,16 +457,18 @@ public sealed class SoloWorldOptions
     /// and public lines (MapConfig _iRoleAlert 200 or 75).</summary>
     public static readonly long[] DefaultTowns = [10100, 10101, 10200, 10201, 10300, 10500, 10600];
 
-    /// <summary>The field maps farming bots fight on (scene ids). Unset: <see cref="DefaultFields"/>.</summary>
+    /// <summary>The field maps farming bots fight on (scene ids), whatever their monsters' levels. Unset: every hunting map
+    /// of the client data, each bot on one that suits its level (Game/Bots/BotFields.cs).</summary>
     public long[]? Fields { get; set; }
 
-    /// <summary>The share of bots that farm (0 to 1, inferred default 0.4), each field filled to half its public line's soft
-    /// limit at most; the rest stand in the towns.</summary>
-    public double FieldShare { get; set; } = 0.4;
+    /// <summary>The share of bots that hunt (0 to 1, inferred default 0.65), each field filled to its room at most; the rest
+    /// stand in the towns.</summary>
+    public double FieldShare { get; set; } = 0.65;
 
-    /// <summary>Prontera South Gate (a new role's first map) and East Gate: Lunatic, Pupa, Poring and Fabre, levels 3 to 8
-    /// (NPCConfig _iLevel), monsters a Novice can beat.</summary>
-    public static readonly long[] DefaultFields = [10111, 10110];
+    /// <summary>The highest level that hunts on a field, and the highest monster level a bot attacks (inferred default 35): bots
+    /// fight with the normal attack only, which stops holding its own against the monsters above it (from level 39-40 ordinary
+    /// monsters hit far harder, AttriMonsterConfig). A higher hunter stays offline.</summary>
+    public int FarmMaxLevel { get; set; } = 35;
 }
 
 /// <summary>
@@ -456,6 +488,11 @@ public sealed class TestingOptions
     /// <summary>Load tests only: the database writer sleeps this long (0-1000 ms) before every commit, emulating a slow
     /// disk such as a VPS one, so loop waits on the writer reproduce on a fast local disk. 0 is off.</summary>
     public int WriterCommitDelayMs { get; set; }
+
+    /// <summary>Load tests only: the game's local time zone as a fixed offset from UTC, in minutes (-840 to 840), instead
+    /// of the machine's. Like starting the server with TZ=Etc/GMT-N, but to the minute, so the 05:00 daily reset can be put
+    /// inside a measurement window. UTC is unchanged. Null keeps the machine's zone.</summary>
+    public int? LocalUtcOffsetMinutes { get; set; }
 
     /// <summary>Tests only: every reuse of a memoized stat sheet (CharacterStatsService.Stats) is compared with a fresh
     /// build and a difference throws, so a state change the memo does not notice fails the test that makes it.</summary>
@@ -845,6 +882,18 @@ public sealed class PartyExpShareOptions
 {
     public bool Enabled { get; set; } = true;
     public PartyExpShareMode Mode { get; set; } = PartyExpShareMode.Split;
+}
+
+/// <summary><see cref="ServerOptions.FieldKillCheckpoint"/>.</summary>
+public sealed class FieldKillCheckpointOptions
+{
+    public bool Enabled { get; set; } = true;
+    /// <summary>A role's deferred kills are written this long after the first of them.</summary>
+    public int IntervalMs { get; set; } = 10_000;
+    /// <summary>... or once this many kills are waiting.</summary>
+    public int MaxKills { get; set; } = 200;
+    /// <summary>A checkpoint not settled this long after it was due stops further deferral for the role until it is.</summary>
+    public int OverdueMs { get; set; } = 20_000;
 }
 
 /// <summary>Split: the EXP is divided evenly between the killer and the members. Full: every member gets the killer's EXP.</summary>

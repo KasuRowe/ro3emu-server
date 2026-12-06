@@ -89,7 +89,7 @@ public sealed partial class GuildService
     /// actor's role): what <see cref="OnlineChangedAsync"/> and <see cref="SceneGuildIdAsync"/> admit.</summary>
     internal ReservationKey[] OwnGuildKeys(GameSession s) => GuildKeys(s, s.Role?.Id, [], [], false, false);
 
-    public Task CreateAsync(GameSession s, GuildCreateReq req) => RunGuildAsync(s, [], [], () => CreateCoreAsync(s, req), characterGate: true);
+    public Task CreateAsync(GameSession s, GuildCreateReq req) => FieldGainsService.WithHoldAsync(s, () => RunGuildAsync(s, [], [], () => CreateCoreAsync(s, req), characterGate: true));
     /// <summary>The operator's guild: free and Normal at once whatever the host's GuildFounding.</summary>
     internal Task CreateInstantAsync(GameSession s, GuildCreateReq req) => RunGuildAsync(s, [], [], () => CreateCoreAsync(s, req, instant: true), characterGate: true);
     public Task ApplyAsync(GameSession s, GuildEnterApplyReq req) => RunGuildAsync(s, req.GuildIds, [], () => ApplyCoreAsync(s, req), true);
@@ -106,7 +106,7 @@ public sealed partial class GuildService
     public Task CancelCreateAsync(GameSession s) => RunGuildAsync(s, [], [], () => CancelCreateCoreAsync(s), disband: true);
     public Task HelperOpeAsync(GameSession s, GuildCreateHelperOpeReq req) => RunGuildAsync(s, req.GuildIds, [], () => HelperOpeCoreAsync(s, req));
     public Task HelperLeaveAsync(GameSession s, GuildCreateHelperLeaveReq req) => RunGuildAsync(s, [], [], () => HelperLeaveCoreAsync(s, req));
-    // Realm-wide guild maintenance runs on the heartbeat (at most once a second), not in the login. Inside
+    // Realm-wide guild maintenance runs detached on the heartbeat (at most every 5 seconds), not in the login. Inside
     // the role select the login only reads guild state and writes the role's own guild blob, which the select's role
     // reservation covers; elsewhere it admits its own guild scope.
     public Task LoginAsync(GameSession s) => ownerRegistry.Current is { RuntimeOnly: false }

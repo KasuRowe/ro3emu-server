@@ -14,7 +14,7 @@ namespace Ro3Emu.Server.Game;
 /// LC_MountServer omits tp on 32743; zero therefore selects the system slot, not an invalid enum.
 /// Mount attributes use the normal StatCalculator pipeline, including per_speed 1131.
 /// </summary>
-public sealed partial class MountService : IGameTicker
+public sealed partial class MountService : IShardTicker
 {
     public const uint Sync = 5012, SetConfig = 32743, ScoreAward = 32744, Ride = 32745, Unlock = 32747;
     public const uint EtchantRefresh = 32748, EtchantSave = 32749, EtchantPlan = 32750;
@@ -29,7 +29,6 @@ public sealed partial class MountService : IGameTicker
     private readonly Deadlines _deadlines;
     private readonly TimeProvider _clock;
     private readonly WardrobeService _wardrobe;
-    private TimeSpan _lastTick;
     private const string ExpiryKey = "mount-expiry";
     private const int SystemSlot = 1;
     private const int FastUseAuto = 3; // enum_FastUseType.AutoUse (Lua_GameDefine.lua)
@@ -287,14 +286,22 @@ public sealed partial class MountService : IGameTicker
     /// MountFlightSwitchAsync). The caller holds the character lock.
     /// </summary>
     /// <returns>The milliseconds the cast waits for the dismount to play, zero when nobody got off.</returns>
-    private async Task<int> DismountForCastAsync(GameSession s, int skillId)
+    internal bool DismountsForCast(GameSession s, int skillId)
     {
         long id = s.Mounts == null ? 0 : Rider(s);
-        if (id == 0 || Slot(id) != SystemSlot || s.WorldState.Flying
-            || FlySkills(_data, s) is { } fly && (skillId == fly.Up || skillId == fly.Down)) return 0;
+        return id != 0 && Slot(id) == SystemSlot && !s.WorldState.Flying
+            && !(FlySkills(_data, s) is { } fly && (skillId == fly.Up || skillId == fly.Down));
+    }
+
+    private async Task<int> DismountForCastAsync(GameSession s, int skillId)
+    {
+        if (!DismountsForCast(s, skillId)) return 0;
         var next = s.Mounts!.Clone();
         if (next.MountIds.TryGetValue(SystemSlot, out var choice)) choice.IsRiding = false;
         var state = CopyState(s); state.QuestMount = 0;
+        // The cast holds the character gate without the field barrier (stage C3): the dismount writes the bag state, so the
+        // role's field kills are written first.
+        await FieldGainsService.FlushNowAsync(s);
         await CommitAsync(s, next, state);
         return DismountMs;
     }
@@ -383,13 +390,15 @@ public sealed partial class MountService : IGameTicker
         await CommitAsync(s, next, look: _wardrobe.WithoutExpired(s));
     }
 
-    public void Tick(GameTime time)
+    public TimeSpan Interval { get; } = TimeSpan.FromSeconds(1);
+
+    public void Tick(GameTime time) => _loop.TickShards(this, time);
+
+    public void Tick(GameTime time, ShardView shard)
     {
-        if (time.Now - _lastTick < TimeSpan.FromSeconds(1)) return;
-        _lastTick = time.Now;
         // Combat/death can invalidate riding without a MountService event. Preserve that small gate for
-        // riders only; expiry itself is handled by the removable deadline above.
-        foreach (var s in _sessions.All().Where(s => s.Role != null && s.Mounts != null && Rider(s) != 0))
+        // riders only; expiry itself is handled by the removable deadline above. Each loop checks its own riders.
+        foreach (var s in shard.Sessions.Where(s => s.Role != null && s.Mounts != null && Rider(s) != 0 && !Bots.BotBrain.Sleeps(s)))
         {
             var lease = _deadlines.Capture(s);
             _loop.PostOwned(s, () => ReconcileCoreAsync(s, lease));

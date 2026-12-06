@@ -19,6 +19,10 @@ public sealed class WorldSessionState
     /// unit for the player yet, so its own attribute changes wait (GameSession.HoldsOwn).</summary>
     public bool SelfPending { get; set; }
 
+    /// <summary>The scene generation whose 30005 may come once more: a reconnect during its handoff can leave the client
+    /// loading it twice (ReconnectService, SceneService.SceneLoadedAsync, #812). 0 when none.</summary>
+    public long ReloadGeneration { get; set; }
+
     public WorldRoleState Saved { get; set; } = new();
     public bool MiniMap { get; set; }
     public ulong NameBoardLimit { get; set; }
@@ -51,6 +55,12 @@ public sealed class WorldSessionState
     public float WalkDir { get; set; }
     /// <summary>The last accepted walk was a move, not a stop: the client is somewhere along it now.</summary>
     public bool Walking { get; set; }
+    /// <summary>Where the last accepted walk report put the player and how fast it said they went (m/s: the speed
+    /// attribute times its speed rate, as GameAoiSink sends it on): a walk is carried on from there only
+    /// (RaidTrialsService.Where).</summary>
+    public float WalkFromX { get; set; }
+    public float WalkFromZ { get; set; }
+    public float WalkSpeedMps { get; set; }
     /// <summary>EntityBase.teamId on this player's unit: its party (TeamService.SyncUnitTeamAsync), 0 when solo.</summary>
     public long UnitTeamId { get; set; }
     /// <summary>Position before the latest WALK, to tell walks from jumps.</summary>
@@ -426,18 +436,28 @@ public sealed partial class WorldCoreService : IGameTicker
 
     public async Task MonitorAsync(GameSession s, MonitorCustomDataReq req)
     {
-        var valid = req.EntityIds.Count <= 256 && req.EntityIds.All(id => Entity(s, id) != null);
-        if (valid)
+        // Every snapshot is taken before the first send: an entity may leave the scene while a send is awaited.
+        var snapshots = req.EntityIds.Count <= 256 ? MonitorSnapshots(s, req.EntityIds) : null;
+        if (snapshots != null)
         {
             s.WorldState.Monitored.Clear(); s.WorldState.Monitored.UnionWith(req.EntityIds);
-            foreach (long id in s.WorldState.Monitored)
-            {
-                var snapshot = new CustomDataChange { EntityId = id };
-                snapshot.CustomDatas.Add(Entity(s, id)!.CustomDatas);
-                if (snapshot.CustomDatas.Count > 0) await s.SendGameAsync(MonitorSync, snapshot);
-            }
+            foreach (var snapshot in snapshots) await s.SendGameAsync(MonitorSync, snapshot);
         }
-        await s.SendGameAsync(MonitorCustom, new MonitorCustomDataResp { Result = valid ? 0 : ErrorCodes.Parameter });
+        await s.SendGameAsync(MonitorCustom, new MonitorCustomDataResp { Result = snapshots != null ? 0 : ErrorCodes.Parameter });
+    }
+
+    /// <summary>The current custom data of each requested entity, or null when one is not in view.</summary>
+    private List<CustomDataChange>? MonitorSnapshots(GameSession s, IEnumerable<long> ids)
+    {
+        List<CustomDataChange> snapshots = [];
+        foreach (long id in ids.Distinct())
+        {
+            if (Entity(s, id) is not { } entity) return null;
+            var snapshot = new CustomDataChange { EntityId = id };
+            snapshot.CustomDatas.Add(entity.CustomDatas);
+            if (snapshot.CustomDatas.Count > 0) snapshots.Add(snapshot);
+        }
+        return snapshots;
     }
 
     private EntityBase? Entity(GameSession viewer, long id)
@@ -454,9 +474,11 @@ public sealed partial class WorldCoreService : IGameTicker
             : Now - s.WorldState.LastEscapeMs < 10_000 ? ErrorCodes.Cooldown : 0;
         var at = _worldData.Map(s.SceneEntry)?.Born;
         if (at == null) error = ErrorCodes.SceneMissing;
+        if (error == 0) s.WorldState.LastEscapeMs = Now; // (inferred) 10-second repeat guard; MapConfig controls availability.
+        long generation = s.SceneGeneration;
         await s.SendGameAsync(StuckEscape, new StuckEscapeRsp { Result = error });
-        if (error != 0) return;
-        s.WorldState.LastEscapeMs = Now; // (inferred) 10-second repeat guard; client MapConfig controls availability.
+        // The born point is the map's the request came from: a scene change while the reply was sent cancels the move.
+        if (error != 0 || s.SceneGeneration != generation || !Ready(s) || s.Dead) return;
         await _scene.TeleportInMapAsync(s, at!.Value);
     }
 
@@ -476,26 +498,22 @@ public sealed partial class WorldCoreService : IGameTicker
         _loop.PostRuntime(async () => { try { await TickAsync(); } finally { _ticking = false; } });
     }
 
+    private Func<GameSession, Task>? _syncFight;
+
     private async Task TickAsync()
     {
-        foreach (var s in _sessions.All().Where(Ready)) await SyncFightAsync(s);
+        _syncFight ??= s => SyncFightAsync(s);
+        foreach (var s in _sessions.All().Where(Ready)) await _loop.OnSessionAsync(s, _syncFight);
         if (Now < _nextSnapshotMs) return;
         _nextSnapshotMs = Now + 1000;
         foreach (var s in _sessions.All()) _scene.ExpireLineLoad(s);
         await _lines.RetireEmptyAsync();
         var boards = new Dictionary<GameSession, EntityNameBoard>();
-        foreach (var s in _sessions.All().Where(Ready))
-        {
-            // Name boards are what a client draws; a session without one gets none built.
-            if (s.ReceivesMessages) await BoardsAsync(s, boards);
-            if (s.WorldState.MiniMap) await MiniMapSnapshotAsync(s);
-            if (s.WorldState.Flying && (!CanFly(s) || MountFlightLost(s))) await ForceLandAsync(s);
-            if (s.WorldState.TemporaryLeaveUntilMs > 0 && s.WorldState.TemporaryLeaveUntilMs <= Now) await ForceLeaveAsync(s);
-        }
+        foreach (var s in _sessions.All().Where(Ready)) await _loop.OnSessionAsync(s, () => SnapshotAsync(s, boards));
         await AdmitQueuedAsync();
         foreach (var s in _sessions.All().Where(s => Ready(s) && _teams.TeamOf(s.Role!.Id).TeamId == 0 && s.WorldState.TeamTargetSnapshot.Length > 0))
         {
-            await s.SendGameAsync(TeamTargets, new TeamTargetAndEnemy());
+            await _loop.OnSessionAsync(s, () => s.SendGameAsync(TeamTargets, new TeamTargetAndEnemy()));
             s.WorldState.TeamTargetSnapshot = "";
         }
         foreach (var group in _sessions.All().Where(Ready).GroupBy(s => (Team: _teams.TeamOf(s.Role!.Id).TeamId, Scene: s.WorldScene)).Where(g => g.Key.Team != 0))
@@ -508,10 +526,20 @@ public sealed partial class WorldCoreService : IGameTicker
             foreach (var s in group)
             {
                 if (s.WorldState.TeamTargetSnapshot == signature) continue;
-                await s.SendGameAsync(TeamTargets, packet);
+                await _loop.OnSessionAsync(s, () => s.SendGameAsync(TeamTargets, packet));
                 s.WorldState.TeamTargetSnapshot = signature;
             }
         }
+    }
+
+    /// <summary>A session's once-a-second step: name boards, the minimap, a forced landing or leave.</summary>
+    private async Task SnapshotAsync(GameSession s, Dictionary<GameSession, EntityNameBoard> boards)
+    {
+        // Name boards are what a client draws; a session without one gets none built.
+        if (s.ReceivesMessages) await BoardsAsync(s, boards);
+        if (s.WorldState.MiniMap) await MiniMapSnapshotAsync(s);
+        if (s.WorldState.Flying && (!CanFly(s) || MountFlightLost(s))) await ForceLandAsync(s);
+        if (s.WorldState.TemporaryLeaveUntilMs > 0 && s.WorldState.TemporaryLeaveUntilMs <= Now) await ForceLeaveAsync(s);
     }
 
     public async Task ToSelfAndViewersAsync(GameSession s, uint id, IMessage body)

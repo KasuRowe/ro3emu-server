@@ -29,6 +29,7 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
          mutation.RequestFingerprint.Length + mutation.SourceKey.Length + mutation.IntentHash.Length) * 2 +
         (mutation.Costs.Count + mutation.Goods.Count) * 256);
     internal override string Label => "economy/" + mutation.CommandKind;
+    internal bool IsFieldCheckpoint => mutation.CommandKind == EconomyMutation.FieldCheckpoint;
     internal override IReadOnlyList<RoleRevisionKey> RoleWrites => child.RoleWrites;
     internal override IReadOnlyList<long> RolePins => child.RolePins;
     internal override IReadOnlyList<OwnerRevisionKey> EntityWrites => child.EntityWrites;
@@ -59,8 +60,9 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
             object?[] original = DecodeChildReceipts((byte[])row.GetValue(5));
             if (row.GetInt32(8) < (mutation.RewardEvidence is null && mutation.CommandKind != "cd13e/daily-reset" ? 1 : 0))
                 throw new InvalidDataException("Committed economic receipt has an invalid leg count.");
-            ValidateChildReceipts(original, child.Parts[0] is ItemDeltaWritePlan replayDelta
-                ? replayDelta.ExpectedReceiptCount : -1, mutation.CommandKind);
+            ValidateChildReceipts(original, ItemReceiptPlans.ExpectedIds(child.Parts[0]), mutation.CommandKind);
+            if (child.Parts[0] is FieldCheckpointItemPlan rows && !rows.Wrote(original[0]))
+                throw new EconomyOperationConflictException("Committed checkpoint wrote other item rows.");
             string storedRealm = row.GetString(7);
             row.Close();
             using var meta = DbSql.Command(db, tx, "SELECT realm_id FROM economy_meta WHERE singleton=1");
@@ -99,8 +101,7 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
         EconomyRoleProgress? beforeProgress = mutation.RewardEvidence is null
             ? null : EconomyRoleProgressRead.Read(db, tx, mutation.ActorRoleId);
         var receipts = (object?[])child.Execute(db, tx);
-        ValidateChildReceipts(receipts, child.Parts[0] is ItemDeltaWritePlan committedDelta
-            ? committedDelta.ExpectedReceiptCount : -1, mutation.CommandKind);
+        ValidateChildReceipts(receipts, ItemReceiptPlans.ExpectedIds(child.Parts[0]), mutation.CommandKind);
         var after = EconomyRoleAssetRead.Read(db, tx, mutation.ActorRoleId);
         if (child.Parts.Skip(2).OfType<DungeonObligationActivatePlan>().SingleOrDefault() is { } activation)
         {
@@ -244,8 +245,13 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
         var taskProgress = child.Parts.OfType<KillTaskProgressPlan>().SingleOrDefault();
         var requiredRoles = new[] { mutation.ActorRoleId }
             .Concat(taskProgress?.CreditedRoles ?? []).Distinct().Order().ToArray();
+        if (mutation.CommandKind == EconomyMutation.FieldCheckpoint && mutation.PlanFingerprint != EventPlanFingerprint.Capture(child))
+            throw new InvalidOperationException("A field checkpoint's intent does not bind its plan.");
+        // Only a checkpoint writes its items through FieldCheckpointItemPlan (rows its kills already changed in memory).
+        bool items = child.Parts.Count > 0 && (child.Parts[0] is ItemDeltaWritePlan ||
+            child.Parts[0] is FieldCheckpointItemPlan && mutation.CommandKind == EconomyMutation.FieldCheckpoint);
         if (!EconomyMutation.IsRewardCommand(mutation.CommandKind) || child.Parts.Count < 2 ||
-            child.Parts[0] is not ItemDeltaWritePlan || child.Parts[1] is not RoleProgressWritePlan ||
+            !items || child.Parts[1] is not RoleProgressWritePlan ||
             !RolePins.Order().SequenceEqual(requiredRoles) ||
             (taskProgress != null && (mutation.CommandKind != "monster-kill" ||
                 child.Parts[^1] != taskProgress || taskProgress.SourceKey != mutation.SourceKey)) ||
@@ -261,6 +267,7 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
             "dungeon-reward" => ["dungeons"],
             "tower-reward" => ["tower"],
             "monster-kill" => [],
+            EconomyMutation.FieldCheckpoint => [],
             "world-revive" => [],
             _ => throw new InvalidOperationException("Unknown E04 command.")
         };
@@ -278,10 +285,11 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
             _ => []
         };
         var sourceExtra = extra.Take(extra.Length - cardSuffix).ToArray();
-        bool columnsValid = mutation.CommandKind == "monster-kill"
+        bool columnsValid = mutation.CommandKind is "monster-kill" or EconomyMutation.FieldCheckpoint
             ? true // The ordered typed grammar below validates the optional kill/card/AFK children.
             : actualColumns.SequenceEqual(requiredColumns.Concat(cardColumns));
-        string[] allowedColumns = mutation.CommandKind == "monster-kill"
+        string[] allowedColumns = mutation.CommandKind == EconomyMutation.FieldCheckpoint ? FieldCheckpointColumns
+            : mutation.CommandKind == "monster-kill"
             ? ["library", "task_followup", "tower", "tasks", "wild_afk", "area_concur", "life_restrict"]
             : mutation.CommandKind is "gather-yield" or "dungeon-reward"
                 ? [.. requiredColumns, "library", "task_followup"] : requiredColumns;
@@ -322,6 +330,9 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
                 sourceExtra is [RoleBlobWritePlan { Column: "dungeons" }, AuctionRunClearPlan, DungeonObligationCompletePlan completed] &&
                 completed.SourceKey == mutation.SourceKey,
             "tower-reward" => trailing is [TowerFirstPassWritePlan],
+            // One role's own parts, each at most once; never quest credit, a follow-up debt or a dungeon obligation.
+            EconomyMutation.FieldCheckpoint => extra.All(x => x is RoleBlobWritePlan blob && FieldCheckpointColumns.Contains(blob.Column)) &&
+                actualColumns.Distinct(StringComparer.Ordinal).Count() == actualColumns.Length,
             _ => trailing.Length == 0
         };
         if (!columnsValid ||
@@ -337,21 +348,45 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
             key.Kind is "auction_run" or "dungeon_reward_obligation";
     }
 
+    /// <summary>The parts a field-kill checkpoint may write besides inventory and progress: Bonus Time, Monster Hunt counters,
+    /// the Codex kill counts, and the battle pass state its kill EXP moves (EconomyMutation.FieldCheckpoint).</summary>
+    internal static readonly string[] FieldCheckpointColumns = ["wild_afk", "area_concur", "library", "new_activities", "activity_runtime"];
+
     private List<EconomyLeg> BuildLegs(Dictionary<(EconomyAsset Asset, EconomyLocation Location), EconomyHolding> before,
         Dictionary<(EconomyAsset Asset, EconomyLocation Location), EconomyHolding> after,
         SqliteConnection db, SqliteTransaction tx)
     {
         if (mutation.CommandKind == "dungeon-reward")
             return BuildDungeonTransferLegs(before, after, EconomyRoleAssetRead.ReadItemBinds(db, tx, mutation.ActorRoleId));
-        var costs = Sum(mutation.Costs);
-        var goods = Sum(mutation.Goods);
+        return PurchaseLegs(before, after, Sum(mutation.Costs), Sum(mutation.Goods), mutation.CommandKind, mutation.OperationId,
+            mutation.SourceKey);
+    }
+
+    /// <summary>
+    /// The legs of a purchase-shaped command from the role's holdings before and after it. A kill reads the whole bag
+    /// twice and changes a few rows: the keys are grouped by asset once, and an asset the command neither costs nor
+    /// grants is only checked to be unchanged (no delta, same metadata) instead of sorted, so the work follows the bag
+    /// once rather than once per asset. Leg order and numbering are those of the stored ledger.
+    /// </summary>
+    internal static List<EconomyLeg> PurchaseLegs(Dictionary<(EconomyAsset Asset, EconomyLocation Location), EconomyHolding> before,
+        Dictionary<(EconomyAsset Asset, EconomyLocation Location), EconomyHolding> after,
+        Dictionary<EconomyAsset, long> costs, Dictionary<EconomyAsset, long> goods, string commandKind, string operationId, string sourceKey)
+    {
+        var byAsset = new Dictionary<EconomyAsset, List<(EconomyAsset Asset, EconomyLocation Location)>>();
+        // A row the command leaves as it was, of an asset it neither costs nor grants, adds no leg and no amount: it is not
+        // grouped at all (most of an aged bag on a kill).
+        foreach (var (key, was) in before)
+            if (!after.TryGetValue(key, out var now) || now.Quantity != was.Quantity || now.Fingerprint != was.Fingerprint
+                || costs.ContainsKey(key.Asset) || goods.ContainsKey(key.Asset)) Group(key);
+        foreach (var key in after.Keys) if (!before.ContainsKey(key)) Group(key);
         var result = new List<EconomyLeg>();
-        foreach (var asset in costs.Keys.Concat(goods.Keys).Concat(before.Keys.Select(x => x.Asset))
-            .Concat(after.Keys.Select(x => x.Asset)).Distinct().OrderBy(x => (int)x.Kind).ThenBy(x => x.Id))
+        foreach (var asset in costs.Keys.Concat(goods.Keys).Concat(byAsset.Keys).Distinct().OrderBy(x => (int)x.Kind).ThenBy(x => x.Id))
         {
             long cost = costs.GetValueOrDefault(asset), good = goods.GetValueOrDefault(asset);
-            var keys = before.Keys.Concat(after.Keys).Where(x => x.Asset == asset).Distinct()
-                .OrderBy(x => x.Location.Key, StringComparer.Ordinal).ThenBy(x => x.Location.Instance, StringComparer.Ordinal).ToArray();
+            var group = byAsset.GetValueOrDefault(asset);
+            if (cost == 0 && good == 0 && Unchanged(group)) continue; // no leg; the checks below would all pass
+            var keys = (group ?? []).OrderBy(x => x.Location.Key, StringComparer.Ordinal)
+                .ThenBy(x => x.Location.Instance, StringComparer.Ordinal).ToArray();
             var changes = keys.Select(key => (Key: key, Before: before.GetValueOrDefault(key), After: after.GetValueOrDefault(key),
                 Delta: checked((after.TryGetValue(key, out var a) ? a.Quantity : 0) -
                     (before.TryGetValue(key, out var b) ? b.Quantity : 0)))).ToArray();
@@ -386,7 +421,7 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
             {
                 var kind = delta < 0 ? EconomyLegKind.Sink : EconomyLegKind.Source;
                 var reason = delta < 0
-                    ? mutation.CommandKind switch
+                    ? commandKind switch
                     {
                         "gather-yield" => EconomyReason.LifeCost,
                         "world-revive" or "cd13e/tower-milestone" => EconomyReason.ItemUse,
@@ -397,10 +432,10 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
                         "cd13e/daily-reset" => EconomyReason.DailyReset,
                         _ => EconomyReason.NpcShopPayment
                     }
-                    : mutation.CommandKind switch
+                    : commandKind switch
                     {
                         "gather-yield" => EconomyReason.GatherYield,
-                        "monster-kill" => EconomyReason.MonsterDrop,
+                        "monster-kill" or EconomyMutation.FieldCheckpoint => EconomyReason.MonsterDrop,
                         "dungeon-reward" or "tower-reward" or "cd13e/tower-milestone" or
                             "cd13e/journey-victory" => EconomyReason.ActivityReward,
                         "cd13e/quest-award" => EconomyReason.QuestReward,
@@ -416,12 +451,29 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
                         "cd13e/grant" => EconomyReason.OwnedGrant,
                         _ => EconomyReason.NpcShopGoods
                     };
-                result.Add(new EconomyLeg(0, mutation.OperationId, result.Count, kind, reason, asset, location,
-                    delta, BeforeFingerprint: prior, AfterFingerprint: next, SourceKey: mutation.SourceKey));
+                result.Add(new EconomyLeg(0, operationId, result.Count, kind, reason, asset, location,
+                    delta, BeforeFingerprint: prior, AfterFingerprint: next, SourceKey: sourceKey));
             }
             string? Fingerprint(EconomyHolding? holding) => asset.Kind == EconomyAssetKind.Item ? holding?.Fingerprint : null;
         }
         return result;
+
+        void Group((EconomyAsset Asset, EconomyLocation Location) key)
+        {
+            if (!byAsset.TryGetValue(key.Asset, out var keys)) byAsset[key.Asset] = keys = [];
+            keys.Add(key);
+        }
+        bool Unchanged(List<(EconomyAsset Asset, EconomyLocation Location)>? keys)
+        {
+            foreach (var key in keys ?? [])
+            {
+                var was = before.GetValueOrDefault(key);
+                var now = after.GetValueOrDefault(key);
+                if ((was?.Quantity ?? 0) != (now?.Quantity ?? 0) || was is not null && now is not null && was.Fingerprint != now.Fingerprint)
+                    return false;
+            }
+            return true;
+        }
     }
 
     private List<EconomyLeg> BuildDungeonTransferLegs(
@@ -626,11 +678,12 @@ internal sealed class EconomyTransactionPlan(RoleItemPlan child, EconomyMutation
             "dungeon-reward" => sourceValues.Length is >= 4 and <= 7 ? sourceValues.Length : -1,
             "tower-reward" => 4,
             "monster-kill" => sourceValues.Length is >= 2 and <= 8 ? sourceValues.Length : -1,
+            EconomyMutation.FieldCheckpoint => sourceValues.Length <= 2 + FieldCheckpointColumns.Length ? sourceValues.Length : -1,
             _ => 2
         };
         if (sourceValues.Length != expected) throw new InvalidDataException("Reward child result count is invalid.");
         if (commandKind == "dungeon-reward" && sourceValues[^1] is not 1 ||
-            commandKind == "gather-yield" && sourceValues.Skip(2).Any(x => x is not 1) ||
+            commandKind is "gather-yield" or EconomyMutation.FieldCheckpoint && sourceValues.Skip(2).Any(x => x is not 1) ||
             commandKind == "monster-kill" && sourceValues.Skip(2).Where((_, index) => index != 1)
                 .Any(x => x is not 1) ||
             commandKind == "dungeon-reward" && sourceValues[2] is not 1 ||
@@ -695,7 +748,8 @@ internal static class EconomyRoleAssetRead
     internal static Dictionary<(EconomyAsset Asset, EconomyLocation Location), EconomyHolding> Read(
         SqliteConnection db, SqliteTransaction tx, long role)
     {
-        var result = new Dictionary<(EconomyAsset, EconomyLocation), EconomyHolding>();
+        // Sized for an aged bag (~170 rows plus currencies): growing from empty rehashed several times per read.
+        var result = new Dictionary<(EconomyAsset, EconomyLocation), EconomyHolding>(256);
         string ownerId = role.ToString(CultureInfo.InvariantCulture);
         var owner = new EconomyOwner(EconomyOwnerKind.Role, ownerId);
         using (var progress = DbSql.Command(db, tx, "SELECT currency FROM role WHERE id=$role"))

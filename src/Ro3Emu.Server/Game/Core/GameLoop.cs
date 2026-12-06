@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Ro3Emu.Server.Diagnostics;
 
@@ -36,13 +37,17 @@ public sealed partial class GameLoop : IHostedService, IDisposable
     /// that cost milliseconds each, so 2 ms ran one or two a tick and left them hundreds of milliseconds late on a busy realm.
     /// Stays under the 15 ms tick target.</summary>
     internal const double TimerBudgetMs = 10;
+    /// <summary>At most this many timers start inside one tick; the rest run between ticks (Run).</summary>
+    internal const int TimersPerTick = 64;
 
     private readonly BlockingCollection<(SendOrPostCallback Callback, object? State, long EnqueuedAt, WorkPermit Permit)> _queue = [];
     private readonly AutoResetEvent _workAvailable = new(false);
     private readonly ServerMetrics? _metrics;
     private readonly List<IGameTicker> _tickers = [];
     private IGameTicker[] _tickersSnapshot = [];
-    private readonly PriorityQueue<Func<Task>, TimeSpan> _timers = new();
+    // Ordered by deadline, then by the order they were scheduled in (Seq).
+    private readonly PriorityQueue<Func<Task>, (TimeSpan Due, long Seq)> _timers = new();
+    private long _timerSeq;
     private readonly TimeProvider _time;
     private readonly ILogger<GameLoop> _log;
     private readonly Thread _thread;
@@ -71,6 +76,10 @@ public sealed partial class GameLoop : IHostedService, IDisposable
     private bool _disposeRequested;
     private bool _queueDisposed;
     private TimeSpan _lastTick;
+    /// <summary>The last tick's time: a timer due by then that the tick did not start is a leftover (Run).</summary>
+    private TimeSpan _leftoverDueBy = TimeSpan.MinValue;
+    private long _leftoverSeq;
+    private bool _leftoversRefused;
     private TimeSpan _nextTick = TickInterval;
     private TimeSpan _nextStuckScan;
 
@@ -79,7 +88,8 @@ public sealed partial class GameLoop : IHostedService, IDisposable
         _log = log;
         _metrics = metrics;
         _time = time ?? TimeProvider.System;
-        _systemClock = ReferenceEquals(_time, TimeProvider.System);
+        // A test zone (Ro3Emu:Testing:LocalUtcOffsetMinutes) changes only the local zone: the time is the system's.
+        _systemClock = ReferenceEquals(_time, TimeProvider.System) || _time is TestZoneClock;
         _orphan = new WorkPermit(this, 0, "orphan continuation", false, 0) { RefCount = int.MaxValue / 2 };
         _context = new LoopContext(this);
         _thread = new Thread(Run) { IsBackground = true, Name = "game-loop" };
@@ -122,6 +132,9 @@ public sealed partial class GameLoop : IHostedService, IDisposable
     public long NowSec => _time.GetUtcNow().ToUnixTimeSeconds();
 
     internal Ownership.OwnerRegistry? Owners { get; set; }
+
+    /// <summary>Stage E1 accounting: posts and timers keep the shard of the work that queued them.</summary>
+    internal LoopShards? Shards { get; set; }
     /// <summary>Admitted work older than this is reported once as stuck, connections excepted (inferred; server tuning).</summary>
     internal TimeSpan StuckWorkAge { get; set; } = TimeSpan.FromSeconds(30);
     // Actual executing callback capability, not an AsyncLocal inherited by detached work.
@@ -174,27 +187,44 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                 // A stopped loop never ticks this list again. Test phase and ordinary admission
                 // together so shutdown cannot begin between them.
                 if (_phase != GameLoopPhase.Accepting) return false;
-                Post(() => { _tickers.Remove(ticker); _tickersSnapshot = [.. _tickers]; onRemoved?.Invoke(); return Task.CompletedTask; });
+                Post(() => { RemoveTicker(ticker); onRemoved?.Invoke(); return Task.CompletedTask; });
                 return true;
             }
         }
-        _tickers.Remove(ticker);
-        _tickersSnapshot = [.. _tickers];
+        RemoveTicker(ticker);
         onRemoved?.Invoke();
         return true;
     }
 
+    private void RemoveTicker(IGameTicker ticker)
+    {
+        _tickers.Remove(ticker);
+        _tickersSnapshot = [.. _tickers];
+        if (ticker is IShardTicker shardTicker) _shardTickerDue.Remove(shardTicker);
+    }
+
     /// <summary>Runs work on the loop after a delay (hit moments, corpse removal, respawns). Call from the loop.</summary>
-    public void Schedule(TimeSpan delay, Func<Task> work)
+    public void Schedule(TimeSpan delay, Func<Task> work) => ScheduleCore(delay, work, bind: true);
+
+    /// <summary>
+    /// <paramref name="bind"/> keeps the queueing work's logical loop (<see cref="LoopShards.Bind"/>); work that already
+    /// picks its own loop when it runs passes false, so it is not wrapped twice.
+    /// </summary>
+    private void ScheduleCore(TimeSpan delay, Func<Task> work, bool bind)
     {
         if (Phase != GameLoopPhase.Accepting) return;
-        if (IsOnLoop || !_thread.IsAlive) _timers.Enqueue(work, Now + delay);
-        else Post(() => { _timers.Enqueue(work, Now + delay); return Task.CompletedTask; });
+        if (bind && Shards != null) work = Shards.Bind(work);
+        if (IsOnLoop || !_thread.IsAlive) _timers.Enqueue(work, (Now + delay, ++_timerSeq));
+        else PostCore(() => { _timers.Enqueue(work, (Now + delay, ++_timerSeq)); return Task.CompletedTask; }, bind: false);
     }
 
     /// <summary>Queues work on the loop without waiting for it.</summary>
-    public void Post(Func<Task> work)
+    public void Post(Func<Task> work) => PostCore(work, bind: true);
+
+    /// <summary><see cref="ScheduleCore"/>'s <paramref name="bind"/> for queued work.</summary>
+    private void PostCore(Func<Task> work, bool bind)
     {
+        if (bind && Shards != null) work = Shards.Bind(work);
         if (!TryAdmit("post", cleanup: false, out var permit))
             throw new InvalidOperationException("Game loop ordinary work admission is closed or full.");
         permit.Work = work;
@@ -320,7 +350,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
             remaining -= step;
             advanceClock(step);
             while (Phase == GameLoopPhase.Accepting
-                && await InvokeAsync(() => Task.FromResult(Now >= _nextTick)).ConfigureAwait(false))
+                && await InvokeAsync(() => Task.FromResult(Now >= _nextTick || LeftoverDue(out _, out _))).ConfigureAwait(false))
             {
             }
             if (Phase == GameLoopPhase.Accepting)
@@ -556,34 +586,16 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                 if (now >= _nextTick)
                 {
                     long tickStart = Stopwatch.GetTimestamp();
-                    // Independent deadlines cannot monopolize the loop. A non-preemptible callback can still overrun;
-                    // remaining due timers retain their original deadline so the lateness metric exposes the debt.
+                    _metrics?.RecordTickStart((now - _nextTick).TotalMilliseconds);
+                    // Independent deadlines cannot monopolize the tick: the rest of the due timers keep their deadline
+                    // (the lateness metric exposes the debt) and take turns with queued work until the next tick.
                     int timers = 0;
-                    while (Phase == GameLoopPhase.Accepting && timers < 64 && Stopwatch.GetElapsedTime(tickStart).TotalMilliseconds < TimerBudgetMs &&
-                           _timers.TryPeek(out var timer, out var due) && due <= now)
-                    {
-                        if (!TryAdmit("timer", cleanup: false, out var permit)) break;
-                        _timers.Dequeue();
-                        permit.Work = timer;
-                        long started = Stopwatch.GetTimestamp();
-                        double lateness = (Now - due).TotalMilliseconds;
-                        var prior = SynchronizationContext.Current;
-                        var priorPermit = _currentPermit.Value;
-                        SynchronizationContext.SetSynchronizationContext(permit.Context);
-                        _currentPermit.Value = permit;
-                        WorkSerial++;
-                        try { _ = RunGuarded(timer, permit); }
-                        finally { _currentPermit.Value = priorPermit; SynchronizationContext.SetSynchronizationContext(prior); }
-                        double timerMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-                        _metrics?.RecordTimer(lateness, timerMs);
-                        if (_metrics != null)
-                        {
-                            string work = PermitWork(permit);
-                            _metrics.RecordItemWork(work, timerMs);
-                            if (timerMs >= SlowItemMs) _metrics.RecordSlowItem(work, timerMs);
-                        }
+                    _leftoversRefused = false;
+                    while (Phase == GameLoopPhase.Accepting && timers < TimersPerTick && Stopwatch.GetElapsedTime(tickStart).TotalMilliseconds < TimerBudgetMs &&
+                           _timers.TryPeek(out var timer, out var key) && key.Due <= now && RunTimer(timer, key.Due))
                         timers++;
-                    }
+                    _leftoverDueBy = now;
+                    _leftoverSeq = _timerSeq;
                     if (Phase != GameLoopPhase.Accepting) _timers.Clear();
                     var time = new GameTime(now, now - _lastTick);
                     _lastTick = now;
@@ -591,6 +603,8 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                         LogRealmPriorityStoodAside(_log, Ownership.ReservationCoordinator.StallGrace.TotalSeconds, Owners.LongHeld(TimeSpan.Zero));
                     long tickerStart = Stopwatch.GetTimestamp();
                     TickSerial++;
+                    // Each ticker's failure is caught below, so the pass always ends here (the shard views' cache).
+                    _inTickerPass = true;
                     foreach (var ticker in Phase == GameLoopPhase.Accepting ? _tickersSnapshot : [])
                     {
                         if (!TryAdmit("ticker " + ticker.GetType().Name, cleanup: false, out var tickerPermit)) break;
@@ -610,6 +624,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                         }
                         _metrics?.RecordTicker(ticker.GetType().Name, Stopwatch.GetElapsedTime(one).TotalMilliseconds);
                     }
+                    _inTickerPass = false;
                     try { ReportStuckWork(now); }
                     catch (Exception e) { LogStuckReportFailed(_log, e); }
                     long finished = Stopwatch.GetTimestamp();
@@ -622,7 +637,21 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                     _nextTick += TickInterval;
                     var after = Now;
                     if (_nextTick <= after)
-                        _nextTick += TimeSpan.FromTicks(((after - _nextTick).Ticks / TickInterval.Ticks + 1) * TickInterval.Ticks);
+                    {
+                        long skipped = (after - _nextTick).Ticks / TickInterval.Ticks + 1;
+                        _nextTick += TimeSpan.FromTicks(skipped * TickInterval.Ticks);
+                        _metrics?.RecordSkippedTicks(skipped);
+                    }
+                }
+                // A timer that was due at the last tick but did not fit in it runs now, one per turn, so a burst of
+                // deadlines (hits and impacts of many fighters) drains within the tick instead of over many ticks. A
+                // deadline that falls between ticks still waits for the next tick, as before.
+                bool ranLeftover = false;
+                if (LeftoverDue(out var left, out var leftDue))
+                {
+                    long leftoverStart = Stopwatch.GetTimestamp();
+                    ranLeftover = RunTimer(left, leftDue);
+                    if (ranLeftover) itemTicks += Stopwatch.GetTimestamp() - leftoverStart; // loop busy counts it like queued work
                 }
                 // Always give queued work one turn after a timer/ticker batch, even if that batch overran.
                 if (_queue.TryTake(out var item))
@@ -640,7 +669,7 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                         if (ms >= SlowItemMs) _metrics.RecordSlowItem(work, ms);
                     }
                 }
-                else if (!_queue.IsCompleted) waiter.Wait(_nextTick - Now);
+                else if (!ranLeftover && !_queue.IsCompleted) waiter.Wait(_nextTick - Now);
             }
         }
         finally
@@ -653,6 +682,49 @@ public sealed partial class GameLoop : IHostedService, IDisposable
                 _workerExited.TrySetResult();
             }
         }
+    }
+
+    /// <summary>
+    /// A timer the last tick could not start: due by that tick and scheduled before it. One scheduled later (a zero
+    /// delay under a frozen test clock) waits for the next tick, so leftovers cannot feed themselves.
+    /// </summary>
+    private bool LeftoverDue([NotNullWhen(true)] out Func<Task>? timer, out TimeSpan due)
+    {
+        timer = null; due = default;
+        if (Phase != GameLoopPhase.Accepting || _leftoversRefused || !_timers.TryPeek(out var next, out var key)
+            || key.Due > _leftoverDueBy || key.Seq > _leftoverSeq) return false;
+        timer = next; due = key.Due;
+        return true;
+    }
+
+    /// <summary>Starts one due timer under its own permit; false when ordinary admission refused it (it stays queued).</summary>
+    private bool RunTimer(Func<Task> timer, TimeSpan due)
+    {
+        if (!TryAdmit("timer", cleanup: false, out var permit))
+        {
+            _leftoversRefused = true; // admission is full: leftovers wait for the next tick instead of retrying every turn
+            return false;
+        }
+        _timers.Dequeue();
+        permit.Work = timer;
+        long started = Stopwatch.GetTimestamp();
+        double lateness = (Now - due).TotalMilliseconds;
+        var prior = SynchronizationContext.Current;
+        var priorPermit = _currentPermit.Value;
+        SynchronizationContext.SetSynchronizationContext(permit.Context);
+        _currentPermit.Value = permit;
+        WorkSerial++;
+        try { _ = RunGuarded(timer, permit); }
+        finally { _currentPermit.Value = priorPermit; SynchronizationContext.SetSynchronizationContext(prior); }
+        double timerMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        _metrics?.RecordTimer(lateness, timerMs);
+        if (_metrics != null)
+        {
+            string work = PermitWork(permit);
+            _metrics.RecordItemWork(work, timerMs);
+            if (timerMs >= SlowItemMs) _metrics.RecordSlowItem(work, timerMs);
+        }
+        return true;
     }
 
     private const double SlowItemMs = 10;

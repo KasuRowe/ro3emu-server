@@ -24,7 +24,7 @@ namespace Ro3Emu.Server.Game;
 /// 1332501 "Warg Howl" (1032 +500, the ${3} 5%; linked by the name).</item>
 /// </list>
 /// </summary>
-public sealed class RidingEffects : IGameTicker
+public sealed class RidingEffects : IShardTicker
 {
     private const int RideAttribute = 17;
     private const long DragonSubType = 6, WolfSubType = 4;
@@ -32,7 +32,8 @@ public sealed class RidingEffects : IGameTicker
     private const int WolfMount = 1500400, HowlBuff = 1332501;
     // The passive groups whose rows carry type 17 special effects: Riding (Knight, Crusader) and Dragon Training.
     private static readonly int[] RideSpeedPassives = [11107, 11407, DragonTraining];
-    // The buffs stand while riding; scene loads and job changes set them again, so a day is "permanent" (inferred).
+    // The buffs stand while riding; scene loads and job changes set them again, so a day is "permanent" (inferred). It is only
+    // the server's bound: they reach the client with no time (BuffService.AddWhileHeldAsync).
     private const int PermanentMs = 86_400_000;
 
     private readonly GameData _data;
@@ -40,15 +41,12 @@ public sealed class RidingEffects : IGameTicker
     private readonly BuffService _buffs;
     private readonly MountService _mounts;
     private readonly HashSet<int> _ridingBuffs;
-    private readonly SessionRegistry _sessions;
     private readonly GameLoop _loop;
-    private readonly ConditionalWeakTable<GameSession, StrongBox<long>> _nextHowl = [];
-    private TimeSpan _lastTick;
+    private static readonly SessionSlot<StrongBox<long>> NextHowlSlot = new();
 
     public RidingEffects(GameData data, CombatService combat, BuffService buffs, MountService mounts, CharacterService character,
-        SceneService scenes, SkillService skills, SessionRegistry sessions, GameLoop loop)
+        SceneService scenes, SkillService skills, GameLoop loop)
     {
-        _sessions = sessions;
         _loop = loop;
         _data = data;
         _combat = combat;
@@ -120,21 +118,23 @@ public sealed class RidingEffects : IGameTicker
         foreach (var stale in s.Buffs.Where(b => _ridingBuffs.Contains(b.ConfigId) && !wanted.Contains(b.ConfigId)).ToList())
             await _buffs.RemoveAsync(s, stale);
         foreach (int id in wanted)
-            if (!s.Buffs.Any(b => b.ConfigId == id && b.ExpireMs > now)) await _buffs.AddAsync(s, id, PermanentMs, role.Id);
+            if (!s.Buffs.Any(b => b.ConfigId == id && b.ExpireMs > now)) await _buffs.AddWhileHeldAsync(s, id, PermanentMs, role.Id);
     }
 
     /// <summary>Wolf Taming's howl: each second, a Ranger whose leased wolf follows unmounted howls when its ${2} is up.</summary>
-    public void Tick(GameTime time)
+    public TimeSpan Interval { get; } = TimeSpan.FromSeconds(1);
+
+    public void Tick(GameTime time) => _loop.TickShards(this, time);
+
+    public void Tick(GameTime time, ShardView shard)
     {
-        if (time.Now - _lastTick < TimeSpan.FromSeconds(1)) return;
-        _lastTick = time.Now;
         long now = _loop.NowMs;
-        foreach (var s in _sessions.All())
+        foreach (var s in shard.Sessions)
         {
-            if (s.Role is not { } role || s.Dead || s.SceneLoading || !CareerSpecialService.IsLeasedMount(s, WolfMount)
+            if (s.Role is not { } role || s.Dead || s.SceneLoading || Bots.BotBrain.Sleeps(s) || !CareerSpecialService.IsLeasedMount(s, WolfMount)
                 || MountService.Rider(s) == WolfMount
                 || _combat.LearnedPassive(s, WolfTaming) is not { DescData: [_, var every, _, var lasts, ..] }) continue;
-            var next = _nextHowl.GetOrCreateValue(s);
+            var next = s.GetOrCreateSlot(NextHowlSlot);
             if (now < next.Value) continue;
             // Keep the cadence: a howl on time counts from when it was due, not from this one-second tick.
             next.Value = (next.Value > 0 && now - next.Value < 1000 ? next.Value : now) + Seconds(every);

@@ -70,7 +70,7 @@ public sealed partial class SkillCastingService
         try
         {
             await LandShownHitAsync(s, arrivedMs); // under a wider admission (GM !skill under Realm) it lands here
-            using var state = await CharacterService.Lock(s);
+            using var state = await CharacterService.LockAsync(s, flush: false); // runtime combat state; an item cost writes the field journal first (exchange)
             // Complete the runtime admission before any socket send can suspend. Frozen packets
             // retain the original order; an obsolete attachment cannot start a committed cast.
             if (s.Owners?.Current is { Notices: null } context) notices = new OwnerNotices(context);
@@ -158,6 +158,8 @@ public sealed partial class SkillCastingService
         if (lease?.Cancelled == true || !ReferenceEquals(s.Attachment, lease) ||
             s.SceneGeneration != scene || s.WorldScene != worldScene || s.SceneLoading) return;
         int turn = owned == null ? SwingLeft(s.SkillCast, row!.Value) : 0;
+        // A refused journal write refuses the cast here, before anything is cancelled or paid.
+        if (owned == null && BeforeCastWrites?.Invoke(s, req.SkillId) == true) await FieldGainsService.FlushNowAsync(s);
         await CancelCastAsync(s, SkillInterruptedInfo.Types.SkillInterruptType.Skill);
         EventAttacks.Remove(s);
         await PayCostsAsync(s, costs);
@@ -251,7 +253,7 @@ public sealed partial class SkillCastingService
         for (; index < step.Members.Count; index++, waited = false)
         {
             if (!ReferenceEquals(s.LineupRun, step.Run) || s.Dead || s.SceneLoading || s.Role == null || s.Progress == null
-                || s.SceneGeneration != step.Generation || s.WorldScene != step.WorldScene)
+                || s.SceneGeneration != step.Generation || s.WorldScene != step.WorldScene || Bots.BotBrain.Sleeps(s))
                 return;
             // Another cast still in its action (the player's own, pressed meanwhile) would refuse the member as busy:
             // the member waits for it once, then is skipped if a cast is still running (inferred).
@@ -435,7 +437,9 @@ public sealed partial class SkillCastingService
         finally { if (_landingShownHit.TryGetValue(s, out var current) && ReferenceEquals(current, landing)) _landingShownHit.Remove(s); }
     }
 
-    private readonly Dictionary<GameSession, Task> _landingShownHit = [];
+    private static readonly SessionSlot<Task> LandingShownHitSlot = new(clearOnRoleReset: false);
+
+    private readonly SessionMap<Task> _landingShownHit = new(LandingShownHitSlot);
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "A shown hit landed before role {Role}'s next cast failed")]
     private static partial void LogShownHitFailed(ILogger logger, Exception exception, long role);
@@ -459,23 +463,23 @@ public sealed partial class SkillCastingService
         return _skills.Level(s.Progress!, (int)GameData.Int(row, "_iSkillID")) >= GameData.Int(row, "_iLevel");
     }
 
-    internal MonsterUnit? FindMonster(long sceneId, long uid) => _world.Map(sceneId).Units.OfType<MonsterUnit>().FirstOrDefault(m => m.Uid == uid && !m.Dead);
+    internal MonsterUnit? FindMonster(long sceneId, long uid) => _world.Map(sceneId).WithUid(uid).OfType<MonsterUnit>().FirstOrDefault(m => !m.Dead);
     internal GameSession? FindPlayer(GameSession s, long uid, bool dead = false) => _world.PlayersIn(s.WorldScene).FirstOrDefault(p => p.Role?.Id == uid && p.Dead == dead);
     internal static bool Finite(Vec3 p) => float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z);
     internal static float Distance(Vec3 a, Vec3 b) => MonsterService.Distance(a.X, a.Z, b.X, b.Z);
     internal static float Range(JsonElement row) => Math.Max(0, GameData.Int(row, "_iDistanceMax") / 100f);
-    internal static string Script(JsonElement row) => row.TryGetProperty("_kScriptLogic", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+    internal static string Script(JsonElement row) => row.TryGetField("_kScriptLogic", out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
     // AcolyteBD4 is Resurrection's mode row under Revive [Buff Effect] (SkillConfig 1411211-1411214), with the same text.
     internal static bool IsResurrection(JsonElement row) => Script(row) is "Resurrection" or "AcolyteBD4";
-    internal static double[] Numbers(JsonElement row, string key) => row.TryGetProperty(key, out var list) && list.ValueKind == JsonValueKind.Array
+    internal static double[] Numbers(JsonElement row, string key) => row.TryGetField(key, out var list) && list.ValueKind == JsonValueKind.Array
         ? [.. list.EnumerateArray().Select(v => GameData.Number(v) ?? 0)] : [];
-    internal static IEnumerable<JsonElement> Tuples(JsonElement row, string key) => row.TryGetProperty(key, out var list) && list.ValueKind == JsonValueKind.Array
+    internal static IEnumerable<JsonElement> Tuples(JsonElement row, string key) => row.TryGetField(key, out var list) && list.ValueKind == JsonValueKind.Array
         ? list.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.Array) : [];
 
     internal bool Relation(JsonElement row, bool friendly, bool self = false, int race = 0, bool dead = false)
     {
         var template = _data.SkillTemplate(GameData.Int(row, "_iScriptShow"));
-        if (template is not { } t || !t.TryGetProperty("m_kSelectInfo", out var selectors) || selectors.ValueKind != JsonValueKind.Array)
+        if (template is not { } t || !t.TryGetField("m_kSelectInfo", out var selectors) || selectors.ValueKind != JsonValueKind.Array)
             return friendly == (GameData.Int(row, "_iDmgType") == 3); // (inferred) typed recovery fallback for rows without a visual selector.
         foreach (var select in selectors.EnumerateArray())
         {
@@ -761,7 +765,7 @@ public sealed partial class SkillCastingService
     internal async Task SwingAsync(GameSession s, MonsterUnit? target, int skillId, long id)
     {
         if (s.Role == null || s.Progress == null) return;
-        using var held = await CharacterService.Lock(s);
+        using var held = await CharacterService.LockAsync(s, flush: false); // a swing changes runtime state only
         // The loop ended while this swing waited for the lock (an interrupt, a sleeping bot's map): no swing after it.
         if (s.Attack == null || Bots.BotBrain.Sleeps(s)) return;
         _character.ReuseStatsInThisWork(s);
@@ -780,7 +784,9 @@ public sealed partial class SkillCastingService
     internal async Task<bool> AdmitAutomaticCostAsync(GameSession s, JsonElement row, CastSkillReq request, long id)
     {
         var costs = ResolveCosts(s, row);
-        if (costs.Items.Count == 0) return true;
+        // Sacrifice's normal attack rows (modes 1-10 of 10011, 10012, 11400) cost [1, 2000, 0, 30]: "Each Normal Attack
+        // consumes 30 HP" holds for the loop's own swings too, not only for the ones the client sends.
+        if (costs is { Items.Count: 0, Attrs.Count: 0, Buffs.Count: 0, Energy.Count: 0, Invalid: false }) return true;
         if (ValidateCosts(s, costs).Error != 0 || !_buffs.CanSpendEnergy(s, row)) return false;
         var lease = s.Attachment;
         long scene = s.SceneGeneration, worldScene = s.WorldScene;
@@ -806,11 +812,19 @@ public sealed partial class SkillCastingService
             StartMs = Now + leadMs, ChantMs = ChantMs(s, row), ActionMs = SkillMs(s, row), Operator = actor,
         };
         s.SkillCast = action;
-        // A caster that may not walk while casting (_bMovement 0) saves up no walking distance until the cast ends: a client
-        // that walks on without reporting it cannot claim the distance afterwards (SceneService.AcceptWalkAsync).
-        // One pressed in mid-walk is the exception: the client walks on (PlayerMoved).
-        if (actor == null && !s.WorldState.Walking && new SkillConfig(row).Movement == 0)
-            SceneService.HoldWalk(s, s.UtcNow.AddMilliseconds(leadMs + action.ChantMs + action.ActionMs), s.WorldState.Walking);
+        // A caster the client holds in place (the Walk bit of 2702 below, WalkHoldMs) saves up no walking distance until the
+        // hold ends: a client that walks on without reporting it cannot claim the distance afterwards
+        // (SceneService.AcceptWalkAsync). One pressed in mid-walk is the exception: the client walks on (PlayerMoved).
+        // A cast the client is not held in holds nothing: a normal attack or a chant it may walk out of. A client on auto
+        // battle walks off a swing to the next target (the swing's move interrupt, or its target dying) and reports that leg
+        // whole; holding the budget for the whole swing refused that leg and put the player back, swing after swing, until it
+        // relogged (most often mounted: a mounted swing first waits MountService.DismountMs, so it held longer).
+        int? walkHold = actor == null ? WalkHoldMs(row, action) : null;
+        if (walkHold is { } locked && !s.WorldState.Walking)
+            SceneService.HoldWalk(s, s.UtcNow.AddMilliseconds(leadMs + locked), walking: false);
+        // A cast that replaced a held one keeps the hold until here (CancelCastAsync), so the bit does not flicker.
+        if (walkHold is { } hold) await _buffs.HoldWalkForCastAsync(s, action.StartMs + hold);
+        else if (actor == null && s.Combat.CastWalkLockUntilMs != 0) await _buffs.HoldWalkForCastAsync(s, 0);
         s.WorldState.ResurrectionCastId = IsResurrection(row) ? id : 0;
         s.Face = face;
         req.Face = face;
@@ -851,7 +865,7 @@ public sealed partial class SkillCastingService
     internal static int ImpactOffset(JsonElement? template, double point, int chantMs, int actionMs)
     {
         double chant = 0, end = 1;
-        if (template is { } t && t.TryGetProperty("m_kState", out var state))
+        if (template is { } t && t.TryGetField("m_kState", out var state))
         {
             var times = Numbers(state, "Time");
             if (times.Length >= 3) { chant = times[1]; end = times[2]; }
@@ -863,6 +877,22 @@ public sealed partial class SkillCastingService
     internal static bool Live(GameSession s, ActiveSkillCast action) => !action.Cancelled && ReferenceEquals(s.SkillCast, action)
         && !s.Dead && !s.SceneLoading && s.Role?.Id == action.OwnerId && s.WorldScene == action.WorldScene
         && (action.Operator == null || !action.Operator.Removing && action.Operator.ExpiresMs > s.NowMs);
+
+    /// <summary>
+    /// How long a Lock skill (_bMovement 0, enum_SkillLockMoveType.Lock) holds its caster in place from the cast's start:
+    /// to the show's m_fStartMoveTime, after which LC_State_Unit_Skill lets a held key walk the skill off, or the whole
+    /// cast when the show has none (LC_Skill_RunTimeContext then never hands the caster back to walking; inferred). A
+    /// chant whose _iChantMoveEffect is not Lock may be walked through, so such casts are not held. Normal attacks keep
+    /// their own pacing (SwingLockUntilMs). Null when nothing is held.
+    /// </summary>
+    private int? WalkHoldMs(JsonElement row, ActiveSkillCast action)
+    {
+        var skill = new SkillConfig(row);
+        if (skill.Movement != 0 || skill.IsNormalAttack(_data) || action.ChantMs > 0 && skill.ChantMoveEffect != 0) return null;
+        int hold = SkillShow.StartMoveOffset(_data.SkillTemplate(skill.ScriptShow), action.ChantMs, action.ActionMs)
+            ?? action.ChantMs + action.ActionMs;
+        return hold > 0 ? hold : null;
+    }
 
     internal int SkillMs(GameSession s, JsonElement row)
     {
@@ -959,6 +989,9 @@ public sealed partial class SkillCastingService
         if (s.SkillCast is not { } action) return;
         action.Cancelled = true;
         s.SkillCast = null;
+        // One cast replaced by the next (Skill) lets the next cast decide the hold in StartCastAsync.
+        if (s.Combat.CastWalkLockUntilMs != 0 && cause != SkillInterruptedInfo.Types.SkillInterruptType.Skill)
+            await _buffs.HoldWalkForCastAsync(s, 0);
         // The client lets a move end a swing only from the show's m_fInterruptTime_move, well after its hit. Without this a
         // step or a 31124 right after the hit, and a new swing, hits faster than the attack speed allows. A swing that killed
         // its target gains nothing from this, and walking on to the next monster must not be refused.
@@ -975,7 +1008,8 @@ public sealed partial class SkillCastingService
     }
 
     /// <summary>A skill row the server casts for the player on its next walk (Swift Warg after Warg Strike or Warg Hunt, TalentProcs).</summary>
-    private readonly ConditionalWeakTable<GameSession, StrongBox<int>> _castOnNextWalk = [];
+    private static readonly SessionSlot<StrongBox<int>> CastOnNextWalkSlot = new(clearOnRoleReset: false);
+    private readonly SessionMap<StrongBox<int>> _castOnNextWalk = new(CastOnNextWalkSlot);
 
     internal void CastOnNextWalk(GameSession s, int row) => _castOnNextWalk.AddOrUpdate(s, new(row));
 
@@ -1018,7 +1052,8 @@ public sealed partial class SkillCastingService
         // has moved: the client interrupts such a cast to walk, and the walk budget is held until the cast ends.
         if (Distance(cast.Origin, s.Position) <= 0.1f && !(s.WorldState.Walking && Now - cast.StartMs > ArrivalGraceMs)) return;
         // A cast that began in mid-walk: the client plays it and walks on with the key held, reporting steps and sending no
-        // 31124 (in-game 3.11), and it casts on reaching range and stops 1 ms later (in-game 11.10). Neither ends the cast;
+        // 31124 (in-game 3.11); a Lock skill's hold (WalkHoldMs) stops it first and the walk goes on once the hold clears
+        // (in-game 1.12). It also casts on reaching range and stops 1 ms later (in-game 11.10). Neither ends the cast;
         // the walk budget stays open for it, so the steps are still paced (inferred). A walk begun after a stop does end it,
         // and so does one that goes on past the arrival grace while a chant still runs (#645, inferred): the client keeps a
         // chanting cast from being interrupted and sends no 31124 for it (LC_Skill_RunTimeContext, Caster state), so the

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Romsg;
 using Ro3Emu.Server.Data.Config;
@@ -21,7 +20,8 @@ public sealed partial class SkillCastingService
     private const int JointBeatGroup = 11221, ShatteredPartGroups = 11222, JetAccelerationBuff = 1634901, UltraBashGroup = 11631;
 
     private sealed class Swings { public int Count; }
-    private readonly ConditionalWeakTable<GameSession, Swings> _wargSwings = [];
+    private static readonly SessionSlot<Swings> WargSwingsSlot = new(clearOnRoleReset: false);
+    private readonly SessionMap<Swings> _wargSwings = new(WargSwingsSlot);
 
     private static bool IsArmCannon(string script) => script.StartsWith("ArmCannon", StringComparison.Ordinal);
 
@@ -160,7 +160,7 @@ public sealed partial class SkillCastingService
         if (SkillConfig.Get(_data, EnergyReleaseRow) is not { } blast) return;
         ScheduleRuntime(action.WorldScene, TimeSpan.FromMilliseconds(countdown), async () =>
         {
-            if (s.Dead || s.Role?.Id != action.OwnerId || s.WorldScene != action.WorldScene) return;
+            if (s.Dead || s.Role?.Id != action.OwnerId || s.WorldScene != action.WorldScene || Bots.BotBrain.Sleeps(s)) return;
             var around = MonstersNear(s, s.Position, blast.Range.FirstOrDefault(1000) / 100f).Take((int)Math.Max(1, blast.TargetMax)).ToList();
             if (around.Count > 0) await CastExtraAsync(s, blast.Row, around);
             if (s.Dead || s.Role?.Id != action.OwnerId) return; // the blast can outlive its caster

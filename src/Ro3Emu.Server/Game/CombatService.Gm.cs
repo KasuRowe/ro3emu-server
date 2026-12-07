@@ -9,7 +9,7 @@ public sealed partial class CombatService
     /// the client establishes the target UID and death intent, not the original server's reward policy.</summary>
     internal async Task<int> GmKillMonsterAsync(GameSession player, long targetId)
     {
-        if (player.Role is not { } role || player.SceneLoading || player.SceneRecoveryRequired || player.Dead
+        if (player.Role is not { } role || player.SceneLoading || player.WorldState.SceneRecoveryRequired || player.Dead
             || player.Attachment?.Cancelled == true || !_sessions.All().Contains(player)) return ErrorCodes.SkillBadState;
         if (player.VisibleUnits.OfType<MonsterUnit>().FirstOrDefault(m => m.Uid == targetId) is not { } monster
             || monster.Removed || monster.Hp <= 0 || !CanHitMonster(player, monster)) return ErrorCodes.SkillTargetInvalid;
@@ -23,7 +23,7 @@ public sealed partial class CombatService
         {
             await SettleMonsterHitAsync(player, monster, before, before);
             if (monster.Hp > 0) return ErrorCodes.FeatureUnavailable; // e.g. the training-dummy owner restored HP
-            foreach (var handler in MonsterDamageApplied)
+            foreach (var handler in MonsterDamageApplied.Handlers)
             {
                 if (!Current()) break;
                 try { await handler(player, monster, before); }

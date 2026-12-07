@@ -16,7 +16,8 @@ namespace Ro3Emu.Server.Game;
 /// </summary>
 public sealed partial class GmCommands(
     IOptions<ServerOptions> options, GameData data, GameLoop loop, TimeProvider clock,
-    SessionRegistry sessions, CharacterService character, SceneService scene, TaskService tasks, ILogger<GmCommands> log)
+    SessionRegistry sessions, CharacterService character, SceneService scene, TaskService tasks, CombatService combat,
+    ILogger<GmCommands> log)
 {
     public const uint BroadcastNotify = 83270;
     public const uint GeneralProcGm = 30300;

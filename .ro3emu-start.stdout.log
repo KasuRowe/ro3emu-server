@@ -1,0 +1,25 @@
+
+RO3Emu - Ragnarok 3 on your own server
+======================================
+  Game folder: C:\Games\Ragnarok3  (release unknown)
+
+> Checking the game
+  this game version works with RO3Emu
+
+> Game data
+  ready (exported 2026-12-01 20:52)
+
+> Starting the server
+  running (ready in 5 s, log C:\Users\KasuRowe\Documents\GitHub\ro3emu-server\src\Ro3Emu.Setup\bin\Release\net10.0\logs\server-20261201-205415.log)
+
+> Patching the game for this server
+
+> Stopping the server
+  stopped. Your characters are saved in C:\Users\KasuRowe\Documents\GitHub\ro3emu-server\src\Ro3Emu.Setup\bin\Release\net10.0\data.
+
+The game folder cannot be written: Access to the path 'C:\Games\Ragnarok3\ro3_Data\Managed\Ro3Emu.ClientHooks.dll' is denied.
+  What to do: Close the game if it is running. If the game is under Program Files, run RO3Emu.exe as administrator once, or move the game to another folder.
+  Details are in C:\Users\KasuRowe\Documents\GitHub\ro3emu-server\src\Ro3Emu.Setup\bin\Release\net10.0\RO3Emu-diagnostics.zip.
+  If you need help, open an issue at https://github.com/aethai/ro3emu-server/issues and attach that file.
+
+  Press Enter to close this window.

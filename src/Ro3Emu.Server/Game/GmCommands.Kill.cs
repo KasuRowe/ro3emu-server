@@ -20,7 +20,7 @@ public sealed partial class GmCommands
             return new() { Result = ErrorCodes.FeatureUnavailable, ErrInfo = "Self-kill is not supported. Enter a monster UID, or select a monster and type !kill in chat." };
         try
         {
-            int result = await services.GetRequiredService<CombatService>().GmKillMonsterAsync(session, target);
+            int result = await combat.GmKillMonsterAsync(session, target);
             return new()
             {
                 Result = result,
@@ -44,8 +44,8 @@ public sealed partial class GmCommands
         // Keep the panel's explicit UID semantics; never turn its 0/self into a selected-target kill.
         if (args.Length == 0)
         {
-            if (session.LockTarget <= 0) { await ReplyAsync(session, "Select a living monster first, or use !kill <target UID>."); return; }
-            args = [session.LockTarget.ToString(System.Globalization.CultureInfo.InvariantCulture)];
+            if (session.Combat.LockTarget <= 0) { await ReplyAsync(session, "Select a living monster first, or use !kill <target UID>."); return; }
+            args = [session.Combat.LockTarget.ToString(System.Globalization.CultureInfo.InvariantCulture)];
         }
         await ReplyAsync(session, (await KillEntityAsync(session, args)).ErrInfo);
     }
